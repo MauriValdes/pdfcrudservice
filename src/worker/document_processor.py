@@ -21,6 +21,7 @@ from pymongo.errors import (
 )
 
 from src.core.exceptions import DatabaseUnavailableError
+from src.database.mongodb import is_recoverable_mongo_error
 from src.models.document import DocumentModel
 from src.repository.gridfs_repository import GridFSRepository
 from src.repository.processing_repository import (
@@ -127,6 +128,7 @@ async def process_claimed_document(
     ms2_client: MS2Client,
     circuit_breaker: CircuitBreaker,
     circuit_breaker_busy_retry_seconds: float,
+    database_unavailable_event: asyncio.Event | None = None,
 ) -> ProcessingResult:
     """Process one claimed document with at most one authorized MS2 extraction.
 
@@ -328,6 +330,11 @@ async def process_claimed_document(
             except Exception as primary_error:
                 if not _is_ambiguous_transition_error(primary_error):
                     raise
+                if (
+                    database_unavailable_event is not None
+                    and is_recoverable_mongo_error(primary_error)
+                ):
+                    database_unavailable_event.set()
 
                 resolution = _TransitionResolution.UNKNOWN
                 observation_timeout = asyncio.timeout(
@@ -351,6 +358,11 @@ async def process_claimed_document(
                 except asyncio.CancelledError:
                     raise
                 except Exception as observation_error:
+                    if (
+                        database_unavailable_event is not None
+                        and is_recoverable_mongo_error(observation_error)
+                    ):
+                        database_unavailable_event.set()
                     observation_timed_out = isinstance(
                         observation_error,
                         TimeoutError,
@@ -714,8 +726,18 @@ async def process_claimed_document(
     # preserves run_with_heartbeat's public call signature and lets the
     # supervisor use exactly the instance captured by resolve_transition().
     setattr(operation, "_transition_coordinator", transition_coordinator)
-    return await run_with_heartbeat(
-        snapshot,
-        processing_repository=processing_repository,
-        operation=operation,
-    )
+    try:
+        return await run_with_heartbeat(
+            snapshot,
+            processing_repository=processing_repository,
+            operation=operation,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        if (
+            database_unavailable_event is not None
+            and is_recoverable_mongo_error(error)
+        ):
+            database_unavailable_event.set()
+        raise

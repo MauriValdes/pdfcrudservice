@@ -7,6 +7,8 @@ from numbers import Real
 from typing import Callable
 from uuid import uuid4
 
+from src.core.exceptions import DatabaseUnavailableError
+from src.database.mongodb import is_recoverable_mongo_error
 from src.repository.gridfs_repository import GridFSRepository
 from src.repository.processing_repository import ProcessingRepository
 from src.worker.circuit_breaker import CircuitBreaker
@@ -91,8 +93,10 @@ class ProcessingWorker:
         self._poll_max_seconds = maximum_interval
 
         self._stop_event = asyncio.Event()
+        self._database_unavailable_event = asyncio.Event()
         self._task_event = asyncio.Event()
         self._active_tasks: dict[str, asyncio.Task] = {}
+        self._processor_error: BaseException | None = None
         self._next_source = "recover"
         self._poll_interval = initial_interval
         self._started = False
@@ -139,9 +143,11 @@ class ProcessingWorker:
             self._cancel_pending_processors()
             await self._drain_tasks()
             raise
-        except Exception:
+        except Exception as error:
             # Acquisition failures and duplicate claims stop admissions. Drain
             # already admitted work before preserving the original exception.
+            if is_recoverable_mongo_error(error):
+                self._cancel_pending_processors()
             interrupted = await self._drain_tasks()
             if interrupted:
                 raise asyncio.CancelledError
@@ -161,6 +167,14 @@ class ProcessingWorker:
 
             if self._stop_event.is_set():
                 return
+            if self._processor_error is not None:
+                error = self._processor_error
+                self._processor_error = None
+                raise error
+            if self._database_unavailable_event.is_set():
+                raise DatabaseUnavailableError(
+                    "MongoDB became unavailable during document processing"
+                )
 
             if len(self._active_tasks) >= self._max_concurrency:
                 self._prepare_task_wait()
@@ -260,6 +274,7 @@ class ProcessingWorker:
                 ms2_client=self._ms2_client,
                 circuit_breaker=self._circuit_breaker,
                 circuit_breaker_busy_retry_seconds=self._poll_initial_seconds,
+                database_unavailable_event=self._database_unavailable_event,
             )
         except asyncio.CancelledError:
             raise
@@ -308,10 +323,11 @@ class ProcessingWorker:
                     "Processor task cancelled for document %s",
                     document_id,
                 )
-            except Exception:
+            except Exception as error:
                 # _process logs a sanitized exception before the task is marked
                 # complete; retrieving it here prevents an unobserved failure.
-                pass
+                if is_recoverable_mongo_error(error):
+                    self._processor_error = error
             else:
                 if isinstance(outcome, ProcessingResult):
                     log_outcome = (

@@ -6,7 +6,9 @@ import math
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from pymongo.errors import ServerSelectionTimeoutError
 
+from src.core.exceptions import DatabaseUnavailableError
 from src.worker.circuit_breaker import CircuitBreaker
 
 
@@ -226,6 +228,171 @@ def test_connection_failure_closes_mongo_and_propagates_primary(monkeypatch):
     mongo.close.assert_awaited_once()
     http.aclose.assert_not_awaited()
     worker.run.assert_not_awaited()
+
+
+def test_lifecycle_retries_transient_startup_failure_until_indexes_are_ready(
+    monkeypatch,
+):
+    lifecycle, _, mongo, http, worker, _, _, _, *_ = _make_lifecycle(monkeypatch)
+    connect_calls = 0
+
+    async def connect():
+        nonlocal connect_calls
+        connect_calls += 1
+        if connect_calls == 1:
+            mongo.connected = False
+            mongo.indexes_ready = False
+            raise ServerSelectionTimeoutError("temporary startup outage")
+        mongo.connected = True
+        mongo.indexes_ready = True
+        mongo.events.append("mongo.ready")
+
+    mongo.connect.side_effect = connect
+
+    async def finish_after_ready():
+        assert mongo.indexes_ready is True
+        mongo.events.append("worker.run")
+
+    worker.run.side_effect = finish_after_ready
+    monkeypatch.setattr("src.worker.worker_lifecycle.asyncio.sleep", AsyncMock())
+
+    asyncio.run(lifecycle.run(asyncio.Event()))
+
+    assert connect_calls == 2
+    assert mongo.events.index("mongo.ready") < mongo.events.index("worker.run")
+    http.aclose.assert_awaited_once()
+    mongo.close.assert_awaited_once()
+
+
+def test_lifecycle_delegates_recovery_to_shared_mongo_manager(monkeypatch):
+    (
+        lifecycle,
+        module,
+        mongo,
+        _http,
+        _worker,
+        _mongo_factory,
+        _http_factory,
+        _worker_factory,
+        *_,
+    ) = _make_lifecycle(monkeypatch)
+    stop_event = asyncio.Event()
+    shared_recovery = AsyncMock()
+    monkeypatch.setattr(
+        module,
+        "retry_connect",
+        shared_recovery,
+        raising=False,
+    )
+
+    asyncio.run(lifecycle.run(stop_event))
+
+    shared_recovery.assert_awaited_once_with(
+        manager=mongo,
+        stop_event=stop_event,
+    )
+
+
+def test_lifecycle_rebuilds_repositories_and_runner_after_runtime_outage(
+    monkeypatch,
+):
+    stop_event = asyncio.Event()
+    first_finished = asyncio.Event()
+    second_started = asyncio.Event()
+    events = []
+    mongo = FakeMongo(events)
+    first_worker = FakeWorker(events)
+    second_worker = FakeWorker(events)
+    first_worker.run.side_effect = DatabaseUnavailableError(
+        "temporary runtime outage"
+    )
+
+    async def second_run():
+        assert first_finished.is_set()
+        events.append("worker.second.started")
+        second_started.set()
+        stop_event.set()
+
+    second_worker.run.side_effect = second_run
+    (
+        lifecycle,
+        module,
+        _,
+        _,
+        _,
+        _,
+        _,
+        worker_factory,
+        _,
+        _,
+        _,
+        breaker_factory,
+    ) = _make_lifecycle(monkeypatch, mongo=mongo, events=events)
+    worker_factory.side_effect = [first_worker, second_worker]
+
+    original_runner = module.ProcessingRepository
+    original_gridfs = module.GridFSRepository
+    processing_repositories = [object(), object()]
+    gridfs_repositories = [object(), object()]
+    original_runner.side_effect = processing_repositories
+    original_gridfs.side_effect = gridfs_repositories
+    worker_factory.side_effect = [first_worker, second_worker]
+
+    async def first_run():
+        first_finished.set()
+        events.append("worker.first.finished")
+        raise DatabaseUnavailableError("temporary runtime outage")
+
+    first_worker.run.side_effect = first_run
+    asyncio.run(lifecycle.run(stop_event))
+
+    assert mongo.connect.await_count == 2
+    assert worker_factory.call_count == 2
+    breaker_factory.assert_called_once_with()
+    first_breaker = worker_factory.call_args_list[0].kwargs["circuit_breaker"]
+    second_breaker = worker_factory.call_args_list[1].kwargs["circuit_breaker"]
+    assert first_breaker is second_breaker
+    assert original_runner.call_count == 2
+    assert original_gridfs.call_count == 2
+    assert first_worker.run.await_count == 1
+    assert second_worker.run.await_count == 1
+    assert second_started.is_set()
+    assert events.index("worker.first.finished") < events.index(
+        "worker.second.started"
+    )
+
+
+def test_lifecycle_can_stop_during_transient_startup_backoff(monkeypatch):
+    stop_event = asyncio.Event()
+    backoff_started = asyncio.Event()
+    lifecycle, module, mongo, http, worker, *_ = _make_lifecycle(monkeypatch)
+
+    async def fail_connect():
+        raise ServerSelectionTimeoutError("temporary startup outage")
+
+    mongo.connect.side_effect = fail_connect
+
+    async def controlled_backoff(*_args, **_kwargs):
+        backoff_started.set()
+        await stop_event.wait()
+
+    monkeypatch.setattr(
+        module.asyncio,
+        "sleep",
+        controlled_backoff,
+    )
+
+    async def exercise():
+        task = asyncio.create_task(lifecycle.run(stop_event))
+        await _wait_for_event(backoff_started)
+        stop_event.set()
+        await asyncio.wait_for(task, timeout=1)
+
+    asyncio.run(exercise())
+
+    worker.run.assert_not_awaited()
+    http.aclose.assert_not_awaited()
+    mongo.close.assert_awaited_once()
 
 
 @pytest.mark.parametrize(

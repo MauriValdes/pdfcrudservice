@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from src.core.exceptions import DatabaseUnavailableError
 from src.worker.circuit_breaker import CircuitBreaker
 
 
@@ -592,6 +593,48 @@ async def test_acquisition_exception_drains_admitted_tasks_before_propagating():
 
 
 @pytest.mark.asyncio
+async def test_database_failure_in_active_processor_is_surfaced_to_supervisor():
+    module = _load_runner()
+    unavailable = DatabaseUnavailableError("temporary database outage")
+    repository = _Repository(recovered=[_document("active")])
+    started = asyncio.Event()
+    processor_finished = asyncio.Event()
+    acquisition_after_failure = asyncio.Event()
+
+    async def processor(_document, **_dependencies):
+        started.set()
+        try:
+            raise unavailable
+        finally:
+            processor_finished.set()
+
+    original_recover = repository.recover_expired_processing
+
+    async def observe_acquisition(worker_id):
+        if processor_finished.is_set():
+            acquisition_after_failure.set()
+        return await original_recover(worker_id)
+
+    repository.recover_expired_processing = observe_acquisition
+    worker = _make_worker(module, repository, processor)
+    run_task = asyncio.create_task(worker.run())
+    try:
+        await _wait(started)
+        await _wait(processor_finished)
+        with pytest.raises(DatabaseUnavailableError) as raised:
+            await asyncio.wait_for(run_task, timeout=1)
+        assert raised.value is unavailable
+        assert run_task.done()
+        assert worker._active_tasks == {}
+        assert acquisition_after_failure.is_set() is False
+    finally:
+        if not run_task.done():
+            worker.request_stop()
+            run_task.cancel()
+        await asyncio.gather(run_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_request_stop_before_run_prevents_any_acquisition():
     module = _load_runner()
     repository = _Repository()
@@ -782,6 +825,7 @@ async def test_processor_receives_all_injected_dependencies():
             ms2_client=ms2_client,
             circuit_breaker=circuit_breaker,
             circuit_breaker_busy_retry_seconds=1.0,
+            database_unavailable_event=worker._database_unavailable_event,
         )
     finally:
         worker.request_stop()

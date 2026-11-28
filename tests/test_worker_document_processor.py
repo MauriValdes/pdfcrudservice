@@ -3906,3 +3906,61 @@ async def test_transition_coordination_is_independent_per_acquisition(monkeypatc
     assert second_renewals >= 2
     first_repository.complete_processing.assert_awaited_once()
     second_repository.complete_processing.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_result_without_connectivity_failure_does_not_signal_outage(
+    monkeypatch,
+):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    repository.complete_processing.return_value = False
+    database_unavailable = asyncio.Event()
+
+    outcome = await processor.process_claimed_document(
+        document,
+        processing_repository=repository,
+        gridfs_repository=gridfs,
+        ms2_client=ms2,
+        circuit_breaker=CircuitBreaker(),
+        circuit_breaker_busy_retry_seconds=1.0,
+        database_unavailable_event=database_unavailable,
+    )
+
+    assert outcome is processor.ProcessingResult.RESULT_NOT_CONFIRMED
+    assert database_unavailable.is_set() is False
+    repository.complete_processing.assert_awaited_once()
+    repository.observe_transition_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_attempt_authorization_is_not_replayed_and_signals_outage(
+    monkeypatch,
+):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    error = _ambiguous_database_error("attempt authorization acknowledgement lost")
+    repository.record_ms2_attempt.side_effect = error
+    database_unavailable = asyncio.Event()
+
+    with pytest.raises(DatabaseUnavailableError) as raised:
+        await processor.process_claimed_document(
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+            circuit_breaker=CircuitBreaker(),
+            circuit_breaker_busy_retry_seconds=1.0,
+            database_unavailable_event=database_unavailable,
+        )
+
+    assert raised.value is error
+    assert database_unavailable.is_set()
+    repository.record_ms2_attempt.assert_awaited_once()
+    ms2.extract.assert_not_awaited()
+    repository.complete_processing.assert_not_awaited()
+    repository.schedule_transient_retry.assert_not_awaited()

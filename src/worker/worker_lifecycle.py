@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 import httpx
 
-from src.database.mongodb import MongoDB
+from src.database.mongodb import MongoDB, is_recoverable_mongo_error, retry_connect
 from src.repository.gridfs_repository import GridFSRepository
 from src.repository.processing_repository import ProcessingRepository
 from src.worker.circuit_breaker import CircuitBreaker
@@ -93,6 +93,7 @@ class WorkerLifecycle:
         primary_error: BaseException | None = None
         primary_traceback = None
         external_cancellation: asyncio.CancelledError | None = None
+        circuit_breaker = None
 
         def request_stop_once() -> None:
             nonlocal stop_requested
@@ -147,16 +148,13 @@ class WorkerLifecycle:
                 "mongodb",
                 mongo.close,
             )
-            await mongo.connect()
+            await retry_connect(manager=mongo, stop_event=stop_event)
+            if stop_event.is_set():
+                raise _StopBeforeRunner
             if not mongo.connected or not mongo.indexes_ready:
                 raise RuntimeError(
                     "MongoDB connection or required indexes are not ready"
                 )
-
-            # Do not acquire any further resources if shutdown arrived during
-            # connect or index initialization.
-            if stop_event.is_set():
-                raise _StopBeforeRunner
 
             processing_repository = ProcessingRepository(mongo.db)
             gridfs_repository = GridFSRepository(mongo.db)
@@ -174,47 +172,78 @@ class WorkerLifecycle:
                 timeout_seconds=self._ms2_timeout_seconds,
             )
             circuit_breaker = self._circuit_breaker_factory()
-            worker = self._worker_factory(
-                processing_repository,
-                gridfs_repository,
-                ms2_client,
-                circuit_breaker=circuit_breaker,
-                **self._worker_kwargs,
-            )
-
-            if not stop_event.is_set():
+            while not stop_event.is_set():
+                worker = self._worker_factory(
+                    processing_repository,
+                    gridfs_repository,
+                    ms2_client,
+                    circuit_breaker=circuit_breaker,
+                    **self._worker_kwargs,
+                )
                 runner_task = asyncio.create_task(worker.run())
                 stop_waiter = asyncio.create_task(stop_event.wait())
                 done, _ = await asyncio.wait(
                     {runner_task, stop_waiter},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                interrupted = await self._cancel_and_consume(stop_waiter)
+                stop_waiter = None
+                if interrupted:
+                    raise asyncio.CancelledError
 
-                # If both become ready together, always consume runner.result().
                 if runner_task in done or runner_task.done():
-                    runner_task.result()
-                else:
-                    request_stop_once()
-                    done, _ = await asyncio.wait(
-                        {runner_task},
-                        timeout=self.shutdown_grace_seconds,
+                    try:
+                        runner_task.result()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        # Only the worker's availability error triggers a new
+                        # cycle; fatal errors retain the original propagation.
+                        if not is_recoverable_mongo_error(error):
+                            raise
+                        # The runner has drained/cancelled its active work.
+                        # Keep Mongo/HTTP alive and wait for a prepared handle.
+                        await retry_connect(
+                            manager=mongo,
+                            stop_event=stop_event,
+                        )
+                        if stop_event.is_set():
+                            break
+                        if not mongo.connected or not mongo.indexes_ready:
+                            raise RuntimeError(
+                                "MongoDB connection or required indexes are not ready"
+                            )
+                        # The previous runner has fully drained before retry;
+                        # bind fresh repositories to the recovered DB handle.
+                        processing_repository = ProcessingRepository(mongo.db)
+                        gridfs_repository = GridFSRepository(mongo.db)
+                        worker = None
+                        runner_task = None
+                        continue
+                    break
+
+                request_stop_once()
+                done, _ = await asyncio.wait(
+                    {runner_task},
+                    timeout=self.shutdown_grace_seconds,
+                )
+                if runner_task not in done and not runner_task.done():
+                    runner_cancel_requested = True
+                    runner_task.cancel()
+                    runner_error, interrupted = await self._await_task_shielded(
+                        runner_task
                     )
-                    if runner_task not in done and not runner_task.done():
-                        runner_cancel_requested = True
-                        runner_task.cancel()
-                        runner_error, interrupted = (
-                            await self._await_task_shielded(runner_task)
-                        )
-                        if interrupted:
-                            raise asyncio.CancelledError
-                        if runner_error is not None and not isinstance(
-                            runner_error, asyncio.CancelledError
-                        ):
-                            raise runner_error
-                        raise TimeoutError(
-                            "Worker runner exceeded shutdown grace period"
-                        )
-                    runner_task.result()
+                    if interrupted:
+                        raise asyncio.CancelledError
+                    if runner_error is not None and not isinstance(
+                        runner_error, asyncio.CancelledError
+                    ):
+                        raise runner_error
+                    raise TimeoutError(
+                        "Worker runner exceeded shutdown grace period"
+                    )
+                runner_task.result()
+                break
         except _StopBeforeRunner:
             pass
         except BaseException as error:

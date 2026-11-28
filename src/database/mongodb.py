@@ -2,7 +2,15 @@ import asyncio
 import logging
 
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import (
+    AutoReconnect,
+    ConnectionFailure,
+    NetworkTimeout,
+    PyMongoError,
+    ServerSelectionTimeoutError,
+)
 
+from src.core.exceptions import DatabaseUnavailableError
 from src.config.config import MONGO_TEST_DATABASE, settings
 from src.database.indexes import ensure_required_indexes
 
@@ -10,6 +18,32 @@ logger = logging.getLogger(__name__)
 
 # Intervalo de supervisión en segundos (configurable)
 SUPERVISION_INTERVAL = 30
+_RETRY_MAX_SECONDS = 30
+_RETRY_BASE_DELAYS = (1, 2, 4, 8, 16)
+_RECOVERABLE_MONGO_ERRORS = (
+    AutoReconnect,
+    ConnectionFailure,
+    NetworkTimeout,
+    ServerSelectionTimeoutError,
+)
+
+
+def is_recoverable_mongo_error(error: BaseException) -> bool:
+    """Return True only for recognized MongoDB availability failures."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, DatabaseUnavailableError):
+            return True
+        if isinstance(current, _RECOVERABLE_MONGO_ERRORS):
+            return True
+        if isinstance(current, PyMongoError) and current.timeout is True:
+            return True
+        if getattr(current, "_mongo_recoverable", False):
+            return True
+        current = current.__cause__
+    return False
 
 
 class MongoDB:
@@ -38,6 +72,10 @@ class MongoDB:
         self._indexes_created = False
         # Contador de reintentos para backoff exponencial (único, gestionado por retry_connect)
         self._retry_attempt = 0
+        self._last_connect_failure_recoverable = False
+        self._reconnect_requested = False
+        self._retry_stop_event: asyncio.Event | None = None
+        self._supervision_error: BaseException | None = None
         # Bandera para indicar si el supervisor debe terminar por caída detectada
         self._supervision_shutdown = False
         # Tarea de supervisión en background (creada por start_supervision)
@@ -107,6 +145,7 @@ class MongoDB:
                 f"La conexión de testing solo permite la base {MONGO_TEST_DATABASE}."
             )
 
+        self._last_connect_failure_recoverable = False
         # Una conexión nueva debe volver a demostrar la disponibilidad del
         # conjunto completo de índices antes de publicar readiness.
         self._connected = False
@@ -155,6 +194,9 @@ class MongoDB:
             await self._cleanup_connection()
             logger.error("No se pudo establecer conexión con MongoDB - ping falló")
             if self._testing:
+                self._last_connect_failure_recoverable = (
+                    is_recoverable_mongo_error(e)
+                )
                 raise RuntimeError(
                     "Falló el ping a MongoDB de testing; revise conectividad y credenciales."
                 ) from None
@@ -185,14 +227,22 @@ class MongoDB:
             )
             await self._cleanup_connection()
             if self._testing:
+                self._last_connect_failure_recoverable = (
+                    is_recoverable_mongo_error(e)
+                )
                 raise RuntimeError(
                     "Falló la inicialización de índices en MongoDB de testing."
                 ) from None
+            self._last_connect_failure_recoverable = (
+                is_recoverable_mongo_error(e)
+            )
             raise
 
         # Recuperación completa (ping + índices): recién aquí se reinicia el
         # contador de reintentos que gestiona retry_connect.
         self._retry_attempt = 0
+        self._last_connect_failure_recoverable = False
+        self._supervision_error = None
 
     async def disconnect(self):
         """Cierra la conexión con MongoDB de forma gracefull."""
@@ -273,6 +323,8 @@ class MongoDB:
                 # Marcar conexión como caída e índices no disponibles
                 self._connected = False
                 self._indexes_created = False
+                if not is_recoverable_mongo_error(e):
+                    self._supervision_error = e
                 # No se reconecta, no se aplica backoff y NO se cierra ni
                 # descarta el cliente: disconnect() es responsable del cierre.
                 # Finalizar inmediatamente para que retry_connect tome el
@@ -336,134 +388,144 @@ db_connection = MongoDB()
 # Función standalone para conexión con reintentos (usada en main.py lifespan)
 # -----------------------------------------------------------------
 
-async def retry_connect():
-    """Intenta reconectar a MongoDB aplicando backoff exponencial de forma indefinida.
+async def retry_connect(
+    manager: MongoDB | None = None,
+    stop_event: asyncio.Event | None = None,
+):
+    """Connect an explicit manager to readiness, or supervise the API singleton.
 
-    Esta función es el ÚNICO responsable de conectar y reconectar MongoDB.
-
-    Arquitectura:
-    1. retry_connect llama a db_connection.connect()
-    2. Si connect() tiene éxito: inicia UNA tarea de supervisión
-    3. retry_connect espera a que la supervisión termine (por caída o cancelación)
-    4. Cuando el supervisor termina, retry_connect aplica backoff y vuelve a conectar
-    5. Si connect() falla directamente: aplica backoff y vuelve a intentar
-
-    Secuencia de backoff: 1, 2, 4, 8, 16, 30, 30, 30... segundos.
-    El contador _retry_attempt se reinicia después de cada recuperación exitosa.
-
-    Esta función NUNCA termina definitivamente después de una conexión exitosa.
-    Espera a que ocurra una caída real o una cancelación antes de reconectar.
+    Worker lifecycles pass their owned manager and receive only a fully
+    initialized connection. The zero-argument API continues supervising the
+    shared singleton for its entire lifespan.
     """
-    logger.info("Tarea retry_connect iniciada: único responsable de conexión MongoDB")
+    supervise = manager is None
+    manager = db_connection if supervise else manager
+    manager._retry_stop_event = stop_event
+    try:
+        while stop_event is None or not stop_event.is_set():
+            supervision_error = getattr(manager, "_supervision_error", None)
+            if supervise and supervision_error is not None:
+                error = supervision_error
+                manager._supervision_error = None
+                raise error
 
-    while True:
-        try:
-            # Paso 1: Intentar conectar
-            await db_connection.connect()
+            if supervise:
+                should_connect = not manager.connected or not manager.indexes_ready
+            else:
+                # A worker calls this only before admission or after its prior
+                # runner has drained. Always establish a fresh verified handle.
+                should_connect = True
 
-            # Paso 2: Verificar conexión
-            if not db_connection.connected:
-                # connect() falló o no estableció conexión; aplicar backoff
-                logger.warning("No fue posible establecer conexión; aplicando backoff exponencial")
-                await _apply_backoff()
-                continue
-
-            # Paso 3: Conexión exitosa - iniciar supervisión UNA sola vez
-            # Cancelar supervisión anterior si existe
-            await db_connection.stop_supervision()
-            db_connection._supervision_task = None
-            db_connection._supervision_shutdown = False
-
-            # Iniciar supervisión continua
-            await db_connection.start_supervision()
-            logger.info("Supervisión MongoDB iniciada, esperando eventos...")
-
-            # Paso 4: Esperar a que ocurra una caída real o cancelación
-            # Este bucle espera a que el supervisor detecte una caída o reciba cancelación
-            try:
-                # Esperamos indefinidamente; el supervisor nos notificará
-                # cambiando _connected a False cuando detecte una caída
-                while db_connection.connected:
-                    # Pausa corta para no consumir CPU
-                    await asyncio.sleep(1)
-
-                # Si salimos del while, significa que connected se puso False
-                # (ya sea por caída detectada por supervisor o cancelación)
-                logger.info("retry_connect: conexión caída detectada, terminando supervisión")
-
-                # Detener supervisión antes de reconectar
-                await db_connection.stop_supervision()
-                db_connection._supervision_task = None
-
-            except asyncio.CancelledError:
-                # Se recibió señal de cancelación durante el apagado
-                logger.info("retry_connect: cancelado durante apagado")
-                # Detener supervisión si está corriendo
+            if should_connect:
                 try:
-                    await db_connection.stop_supervision()
-                except Exception:
-                    pass
-                db_connection._supervision_task = None
-                # Marcar estado como caído, pero NO descartar client/db:
-                # se conservan las referencias para que disconnect() cierre
-                # los recursos durante el apagado.
-                db_connection._connected = False
-                db_connection._indexes_created = False
-                raise
+                    await manager.connect()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    recoverable = (
+                        is_recoverable_mongo_error(error)
+                        or getattr(
+                            manager,
+                            "_last_connect_failure_recoverable",
+                            False,
+                        )
+                    )
+                    if not recoverable:
+                        raise
+                    if await _apply_manager_backoff(manager):
+                        return
+                    continue
 
-            # Si llegamos aquí, la conexión cayó y ya no hay supervisor corriendo
-            # Aplicar backoff y volver a intentar conexión (ÚNICA espera por este fallo)
-            await _apply_backoff()
+            if not manager.connected or not manager.indexes_ready:
+                raise RuntimeError(
+                    "MongoDB connect returned before connection and indexes were ready"
+                )
 
-        except asyncio.CancelledError:
-            # Se recibió señal de cancelación durante el apagado
-            logger.info("retry_connect: cancelado durante apagado - propagando")
-            # Detener supervisión si sigue activa (no-op si ya terminó)
-            try:
-                await db_connection.stop_supervision()
-            except Exception:
-                pass
-            # Marcar estado como caído, pero NO descartar client/db:
-            # se conservan las referencias para que disconnect() cierre
-            # los recursos durante el apagado.
-            db_connection._connected = False
-            db_connection._indexes_created = False
-            raise
+            if not supervise:
+                return
 
-        except Exception as e:
-            logger.error(f"Error en tarea retry_connect: {e}")
-            # Fallo inesperado: exactamente UNA espera de backoff por este fallo
-            await _apply_backoff()
+            stop_supervision = getattr(manager, "stop_supervision", None)
+            start_supervision = getattr(manager, "start_supervision", None)
+            if callable(stop_supervision):
+                await stop_supervision()
+            manager._supervision_shutdown = False
+            if callable(start_supervision):
+                await start_supervision()
+
+            manager._reconnect_requested = False
+            while (
+                manager.connected
+                and not manager._reconnect_requested
+                and (stop_event is None or not stop_event.is_set())
+            ):
+                if await _wait_or_stop(1, stop_event):
+                    return
+
+            if stop_event is not None and stop_event.is_set():
+                return
+            supervision_error = getattr(manager, "_supervision_error", None)
+            if supervision_error is not None:
+                error = supervision_error
+                manager._supervision_error = None
+                raise error
+            if callable(stop_supervision):
+                await stop_supervision()
+            if await _apply_manager_backoff(manager):
+                return
+    except asyncio.CancelledError:
+        stop_supervision = getattr(manager, "stop_supervision", None)
+        if callable(stop_supervision):
+            await stop_supervision()
+        if hasattr(manager, "_connected"):
+            manager._connected = False
+        if hasattr(manager, "_indexes_created"):
+            manager._indexes_created = False
+        raise
+    finally:
+        manager._retry_stop_event = None
 
 
-async def _apply_backoff():
-    """Aplica la secuencia de backoff exponencial: 1, 2, 4, 8, 16, 30, 30, 30... segundos.
+async def _wait_or_stop(
+    delay: float,
+    stop_event: asyncio.Event | None,
+) -> bool:
+    if stop_event is None:
+        await asyncio.sleep(delay)
+        return False
+    sleeper = asyncio.create_task(asyncio.sleep(delay))
+    stopper = asyncio.create_task(stop_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {sleeper, stopper},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        return stopper in done
+    finally:
+        for task in (sleeper, stopper):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(sleeper, stopper, return_exceptions=True)
 
-    Este es el único lugar que gestiona el contador de reintentos.
-    El contador se reinicia después de una recuperación exitosa.
 
-    Lógica:
-    - Intento 1: 1 segundo
-    - Intento 2: 2 segundos
-    - Intento 3: 4 segundos
-    - Intento 4: 8 segundos
-    - Intento 5: 16 segundos
-    - Intento 6 y posteriores: 30 segundos (máximo)
-    - Después de una recuperación exitosa, _retry_attempt se reinicia en connect()
-    """
-    # Calcular backoff basándose en el contador actual
-    # El contador se reinicia a 0 después de cada conexión exitosa en connect()
-    attempt_num = db_connection._retry_attempt + 1
+async def _apply_manager_backoff(manager: MongoDB) -> bool:
+    if manager is db_connection:
+        return await _apply_backoff()
+    return await _apply_backoff(manager=manager)
 
-    # Secuencia: 1, 2, 4, 8, 16, 30, 30, 30...
-    backoff_map = {1: 1, 2: 2, 3: 4, 4: 8, 5: 16}
-    backoff = backoff_map.get(attempt_num, 30)  # 6+ intentos = 30s
 
-    # Incrementar contador para próximo fallo.
-    # SIN reinicio por límite de intentos: la secuencia continúa indefinidamente
-    # como 1, 2, 4, 8, 16, 30, 30, 30... El contador SOLO se reinicia en
-    # connect(), tras una recuperación completa (ping + índices).
-    db_connection._retry_attempt += 1
-
-    logger.info(f"Reintentando conexión en {backoff}s (intento {attempt_num})...")
-    await asyncio.sleep(backoff)
+async def _apply_backoff(manager: MongoDB | None = None):
+    """Apply the existing capped sequence to the selected manager."""
+    manager = manager or db_connection
+    attempt_num = getattr(manager, "_retry_attempt", 0) + 1
+    backoff = (
+        _RETRY_BASE_DELAYS[attempt_num - 1]
+        if attempt_num <= len(_RETRY_BASE_DELAYS)
+        else _RETRY_MAX_SECONDS
+    )
+    manager._retry_attempt = attempt_num
+    logger.info(
+        "Reintentando conexi?n MongoDB en %ss (intento %s)",
+        backoff,
+        attempt_num,
+    )
+    return await _wait_or_stop(backoff, manager._retry_stop_event)

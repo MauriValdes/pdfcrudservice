@@ -53,11 +53,20 @@ P4 - apagado graceful:
 
 import asyncio
 import contextlib
+import inspect
 
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
-from pymongo.errors import ServerSelectionTimeoutError
+from pymongo.errors import (
+    AutoReconnect,
+    ConfigurationError,
+    ConnectionFailure,
+    NetworkTimeout,
+    OperationFailure,
+    PyMongoError,
+    ServerSelectionTimeoutError,
+)
 
 import src.database.mongodb as mongodb
 import src.main as src_main
@@ -65,6 +74,18 @@ from src.config.config import settings
 from src.database.mongodb import _apply_backoff, db_connection, retry_connect
 from fastapi.testclient import TestClient
 from src.main import app
+
+
+class _TimeoutPyMongoError(PyMongoError):
+    @property
+    def timeout(self):
+        return True
+
+
+class _NonTimeoutPyMongoError(PyMongoError):
+    @property
+    def timeout(self):
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +404,10 @@ async def test_retry_connect_recupera_fallo_transitorio_de_indices_y_readiness(
     state["mongo_disponible"] = True
     monkeypatch.setattr(mongodb, "AsyncIOMotorClient", factory)
     initializer = AsyncMock(
-        side_effect=[RuntimeError("fallo transitorio"), None]
+        side_effect=[
+            ServerSelectionTimeoutError("fallo transitorio"),
+            None,
+        ]
     )
     monkeypatch.setattr(
         mongodb, "ensure_required_indexes", initializer, raising=False
@@ -521,6 +545,219 @@ async def test_contador_reiniciado_tras_recuperacion_completa(
 # ---------------------------------------------------------------------------
 # 4. Una sola espera de backoff tras una caída
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        AutoReconnect("temporary reconnect"),
+        ConnectionFailure("connection lost"),
+        NetworkTimeout("network timeout"),
+        ServerSelectionTimeoutError("server selection timed out"),
+        _TimeoutPyMongoError("operation timed out"),
+    ],
+)
+def test_clasificador_mongo_reconoce_solo_fallos_transitorios(error):
+    classifier = getattr(mongodb, "is_recoverable_mongo_error", None)
+    assert callable(classifier), (
+        "mongodb debe exponer el clasificador de conectividad recuperable"
+    )
+    assert classifier(error) is True
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OperationFailure("authentication failed", code=18),
+        ConfigurationError("invalid Mongo configuration"),
+        ValueError("programming/configuration error"),
+        RuntimeError("unexpected application error"),
+        _NonTimeoutPyMongoError("non-timeout Mongo failure"),
+    ],
+)
+def test_clasificador_mongo_no_convierte_fallos_fatales_en_reintentos(error):
+    classifier = getattr(mongodb, "is_recoverable_mongo_error", None)
+    assert callable(classifier), (
+        "mongodb debe exponer el clasificador de conectividad recuperable"
+    )
+    assert classifier(error) is False
+
+
+async def test_retry_connect_por_instancia_no_comparte_estado_ni_cancelacion(
+    clean_db_connection, monkeypatch
+):
+    """La ruta de API sin argumentos conserva el singleton; workers pueden
+    ejecutar reconexión aislada por manager y cancelar solo su propia tarea."""
+    first = mongodb.MongoDB()
+    second = mongodb.MongoDB.for_testing()
+    first_stop = asyncio.Event()
+    second_stop = asyncio.Event()
+    first_calls = 0
+    second_calls = 0
+    first_waiting = asyncio.Event()
+    second_waiting = asyncio.Event()
+
+    async def first_connect():
+        nonlocal first_calls
+        first_calls += 1
+        raise ServerSelectionTimeoutError("first manager unavailable")
+
+    async def second_connect():
+        nonlocal second_calls
+        second_calls += 1
+        raise ServerSelectionTimeoutError("second manager unavailable")
+
+    async def controlled_backoff(manager):
+        manager._retry_attempt += 1
+        (first_waiting if manager is first else second_waiting).set()
+        await (
+            first_stop.wait()
+            if manager is first
+            else second_stop.wait()
+        )
+
+    monkeypatch.setattr(first, "connect", first_connect)
+    monkeypatch.setattr(second, "connect", second_connect)
+    monkeypatch.setattr(mongodb, "_apply_backoff", controlled_backoff)
+    parameters = inspect.signature(mongodb.retry_connect).parameters
+    assert {"manager", "stop_event"}.issubset(parameters), (
+        "retry_connect debe conservar la llamada global sin argumentos y "
+        "aceptar un manager y stop_event por instancia"
+    )
+
+    first_retry = asyncio.create_task(
+        mongodb.retry_connect(manager=first, stop_event=first_stop)
+    )
+    second_retry = asyncio.create_task(
+        mongodb.retry_connect(manager=second, stop_event=second_stop)
+    )
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(first_waiting.wait(), second_waiting.wait()),
+            timeout=1,
+        )
+        assert first_calls == second_calls == 1
+        assert first._retry_attempt == second._retry_attempt == 1
+        assert db_connection._retry_attempt == 0
+
+        first_stop.set()
+        await asyncio.wait_for(first_retry, timeout=1)
+        assert second_retry.done() is False
+        assert second._retry_attempt == 1
+    finally:
+        first_stop.set()
+        second_stop.set()
+        await asyncio.gather(
+            first_retry,
+            second_retry,
+            return_exceptions=True,
+        )
+        await first.disconnect()
+        await second.disconnect()
+
+
+async def test_backoff_por_instancia_reutiliza_secuencia_y_reinicia_tras_ready(
+    clean_db_connection, fake_clock, monkeypatch
+):
+    first = mongodb.MongoDB()
+    second = mongodb.MongoDB.for_testing()
+    delays = []
+    apply_backoff = mongodb._apply_backoff
+    state, factory, _ = _make_mongo_mocks()
+    state["mongo_disponible"] = True
+    monkeypatch.setattr(mongodb, "AsyncIOMotorClient", factory)
+
+    async def capture_backoff(manager):
+        before = len(fake_clock.delays)
+        await apply_backoff(manager=manager)
+        delays.extend(fake_clock.delays[before:])
+
+    monkeypatch.setattr(mongodb, "_apply_backoff", capture_backoff)
+    try:
+        for _ in range(7):
+            await mongodb._apply_backoff(manager=first)
+        assert delays == [1, 2, 4, 8, 16, 30, 30]
+        assert first._retry_attempt == 7
+        assert second._retry_attempt == 0
+
+        await first.connect()
+        assert first.connected is True
+        assert first.indexes_ready is True
+        assert first._retry_attempt == 0
+        await mongodb._apply_backoff(manager=first)
+        assert fake_clock.delays[-1] == 1
+        assert first._retry_attempt == 1
+        assert second._retry_attempt == 0
+    finally:
+        await first.disconnect()
+        await second.disconnect()
+
+
+@pytest.mark.parametrize("testing", [False, True], ids=["application", "testing"])
+async def test_retry_connect_keeps_unexpected_index_runtime_error_fatal(
+    testing, monkeypatch
+):
+    manager = mongodb.MongoDB.for_testing() if testing else mongodb.MongoDB()
+    state, factory, _ = _make_mongo_mocks()
+    state["mongo_disponible"] = True
+    monkeypatch.setattr(mongodb, "AsyncIOMotorClient", factory)
+    initializer = AsyncMock(
+        side_effect=RuntimeError("unexpected index initialization failure")
+    )
+    monkeypatch.setattr(mongodb, "ensure_required_indexes", initializer)
+    backoff = AsyncMock(return_value=True)
+    monkeypatch.setattr(mongodb, "_apply_backoff", backoff)
+
+    try:
+        with pytest.raises(RuntimeError):
+            await retry_connect(manager=manager, stop_event=asyncio.Event())
+
+        assert factory.call_count == 1
+        initializer.assert_awaited_once()
+        backoff.assert_not_awaited()
+        assert manager.connected is False
+        assert manager.indexes_ready is False
+    finally:
+        await manager.disconnect()
+
+
+@pytest.mark.parametrize("testing", [False, True], ids=["application", "testing"])
+async def test_retry_connect_recovers_recognized_transient_index_error(
+    testing, monkeypatch
+):
+    manager = mongodb.MongoDB.for_testing() if testing else mongodb.MongoDB()
+    state, factory, _ = _make_mongo_mocks()
+    state["mongo_disponible"] = True
+    monkeypatch.setattr(mongodb, "AsyncIOMotorClient", factory)
+    initializer = AsyncMock(
+        side_effect=[
+            ServerSelectionTimeoutError("temporary index initialization outage"),
+            None,
+        ]
+    )
+    monkeypatch.setattr(mongodb, "ensure_required_indexes", initializer)
+    backoff = AsyncMock(return_value=False)
+    monkeypatch.setattr(mongodb, "_apply_backoff", backoff)
+    stop_event = asyncio.Event()
+    manager.stop_supervision = AsyncMock()
+
+    async def start_supervision_and_stop():
+        stop_event.set()
+
+    manager.start_supervision = AsyncMock(
+        side_effect=start_supervision_and_stop
+    )
+
+    try:
+        await retry_connect(manager=manager, stop_event=stop_event)
+
+        assert factory.call_count == 2
+        assert initializer.await_count == 2
+        backoff.assert_awaited_once()
+        assert manager.connected is True
+        assert manager.indexes_ready is True
+    finally:
+        await manager.disconnect()
 
 
 async def test_una_sola_espera_de_backoff_tras_caida(

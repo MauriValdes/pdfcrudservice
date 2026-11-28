@@ -3219,3 +3219,284 @@ async def test_missing_gridfs_original_fails_claim_without_attempt_or_http(
         await context.db["fs.chunks"].delete_many(
             {"files_id": fixture["file_id"]}
         )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "failure_point",
+    ["recovery-read", "claim-ack-after-apply"],
+    ids=["recovery-read-outage", "ambiguous-claim-ack"],
+)
+@pytest.mark.asyncio
+async def test_worker_lifecycle_resumes_real_mongo_work_after_injected_acquisition_outage(
+    worker_integration_context,
+    monkeypatch,
+    failure_point,
+):
+    from src.core.exceptions import DatabaseUnavailableError
+    from src.worker.worker_lifecycle import WorkerLifecycle
+    from src.worker.worker_runner import ProcessingWorker
+
+    context = worker_integration_context
+    clock = _freeze_worker_clock(monkeypatch, _current_bson_utc())
+    fixture = await _create_pending_pdf(context, "u472-acquisition-recovery")
+    manager = MongoDB.for_testing()
+    original_connect = manager.connect
+    connect_calls = 0
+    completed = asyncio.Event()
+    outage_injected = asyncio.Event()
+    repository_instances = []
+    orphaned_claims = []
+    recovered_claims = []
+    claim_calls = 0
+    requests = []
+    stop_event = asyncio.Event()
+
+    async def counted_connect(*args, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        result = await original_connect(*args, **kwargs)
+        if failure_point == "claim-ack-after-apply" and connect_calls == 2:
+            clock.now += timedelta(seconds=61)
+        return result
+
+    manager.connect = counted_connect
+    real_repository_factory = ProcessingRepository
+
+    class _AvailabilityFaultRepository:
+        def __init__(self, db):
+            self._repository = real_repository_factory(db)
+            self._fail_first_recovery = not outage_injected.is_set()
+            repository_instances.append(self)
+
+        def __getattr__(self, name):
+            return getattr(self._repository, name)
+
+        async def recover_expired_processing(self, worker_id):
+            if (
+                failure_point == "recovery-read"
+                and self._fail_first_recovery
+            ):
+                self._fail_first_recovery = False
+                outage_injected.set()
+                raise DatabaseUnavailableError("controlled acquisition outage")
+            recovered = await self._repository.recover_expired_processing(
+                worker_id
+            )
+            if recovered is not None:
+                recovered_claims.append(recovered)
+            return recovered
+
+        async def claim_pending(self, worker_id):
+            nonlocal claim_calls
+            claim_calls += 1
+            if failure_point == "recovery-read":
+                assert connect_calls >= 2, (
+                    "claim must wait until MongoDB has reconnected"
+                )
+            if failure_point == "claim-ack-after-apply" and claim_calls == 1:
+                claimed = await self._repository.claim_pending(worker_id)
+                assert claimed is not None
+                orphaned_claims.append(claimed)
+                outage_injected.set()
+                raise DatabaseUnavailableError(
+                    "controlled claim acknowledgement loss"
+                )
+            if failure_point == "claim-ack-after-apply":
+                assert recovered_claims, (
+                    "an ambiguously claimed job must be recovered by expired "
+                    "lease before any later pending claim"
+                )
+            return await self._repository.claim_pending(worker_id)
+
+        async def complete_processing(self, *args, **kwargs):
+            acknowledged = await self._repository.complete_processing(
+                *args, **kwargs
+            )
+            if acknowledged:
+                completed.set()
+            return acknowledged
+
+    async def transport_handler(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"content": _SUCCESS_CONTENT, "page_count": _SUCCESS_PAGE_COUNT},
+        )
+
+    http_clients = []
+
+    def http_client_factory():
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(transport_handler)
+        )
+        http_clients.append(client)
+        return client
+
+    from src.worker import worker_lifecycle
+
+    monkeypatch.setattr(
+        worker_lifecycle,
+        "ProcessingRepository",
+        _AvailabilityFaultRepository,
+    )
+    lifecycle = WorkerLifecycle(
+        mongo_factory=lambda: manager,
+        http_client_factory=http_client_factory,
+        worker_factory=ProcessingWorker,
+        ms2_base_url=_MOCK_MS2_BASE_URL,
+        ms2_timeout_seconds=2.0,
+        worker_kwargs={
+            "max_concurrency": 1,
+            "poll_initial_seconds": 0.01,
+            "poll_max_seconds": 0.02,
+        },
+        shutdown_grace_seconds=1.0,
+    )
+    lifecycle_task = asyncio.create_task(lifecycle.run(stop_event))
+    try:
+        try:
+            await asyncio.wait_for(completed.wait(), timeout=3.0)
+        except TimeoutError:
+            if lifecycle_task.done():
+                await lifecycle_task
+            raise
+        stop_event.set()
+        await asyncio.wait_for(lifecycle_task, timeout=3.0)
+
+        persisted = await context.collection.find_one(
+            {"_id": fixture["document_id"]}
+        )
+        assert outage_injected.is_set()
+        assert connect_calls >= 2
+        assert len(repository_instances) >= 2
+        assert len(
+            {id(instance._repository.db) for instance in repository_instances}
+        ) >= 2, "repositories must bind to the current MongoDB handle"
+        assert len(requests) == 1
+        assert persisted["status"] == "completed"
+        assert persisted["attempt_count"] == 1
+        assert persisted["content"] == _SUCCESS_CONTENT
+        assert persisted["processing_cycle_id"]
+        if failure_point == "claim-ack-after-apply":
+            assert len(orphaned_claims) == 1
+            assert len(recovered_claims) == 1
+            assert (
+                recovered_claims[0].fencing_token
+                != orphaned_claims[0].fencing_token
+            )
+            assert (
+                recovered_claims[0].processing_cycle_id
+                == orphaned_claims[0].processing_cycle_id
+            )
+            assert recovered_claims[0].attempt_count == 0
+        else:
+            assert orphaned_claims == []
+        assert await context.gridfs.read(fixture["file_id"]) == fixture["pdf_bytes"]
+    finally:
+        stop_event.set()
+        if not lifecycle_task.done():
+            lifecycle_task.cancel()
+        await asyncio.gather(lifecycle_task, return_exceptions=True)
+        for client in http_clients:
+            await client.aclose()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("apply_write", "expected_status"),
+    [(True, "completed"), (False, "processing")],
+    ids=["ambiguous-applied", "ambiguous-not-applied"],
+)
+@pytest.mark.asyncio
+async def test_database_outage_during_ambiguous_transition_is_signaled_without_replay(
+    worker_integration_context,
+    monkeypatch,
+    apply_write,
+    expected_status,
+):
+    from src.core.exceptions import DatabaseUnavailableError
+
+    context = worker_integration_context
+    clock = _freeze_worker_clock(monkeypatch, _current_bson_utc())
+    fixture = await _create_pending_pdf(
+        context,
+        f"u472-ambiguous-outage-{expected_status}",
+    )
+    repository = ProcessingRepository(context.db)
+    claimed = await repository.claim_pending(
+        f"worker-u472-ambiguous-{uuid4()}"
+    )
+    assert claimed is not None
+    assert claimed.id == str(fixture["document_id"])
+    outage_event = asyncio.Event()
+    requests = []
+
+    async def transport_handler(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"content": _SUCCESS_CONTENT, "page_count": _SUCCESS_PAGE_COUNT},
+        )
+
+    class _OutageDuringObservationRepository(_AmbiguousTransitionRepository):
+        async def observe_transition_state(self, *args, **kwargs):
+            self.observation_reads += 1
+            raise DatabaseUnavailableError(
+                "controlled outage during observation"
+            )
+
+    controlled_repository = _OutageDuringObservationRepository(
+        repository,
+        operation="complete_processing",
+        apply_before_raise=apply_write,
+    )
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(transport_handler)
+    )
+    try:
+        result = await asyncio.wait_for(
+            process_claimed_document(
+                claimed,
+                processing_repository=controlled_repository,
+                gridfs_repository=context.gridfs,
+                ms2_client=MS2Client(
+                    client,
+                    base_url=_MOCK_MS2_BASE_URL,
+                    timeout_seconds=2.0,
+                ),
+                circuit_breaker=CircuitBreaker(),
+                circuit_breaker_busy_retry_seconds=0.01,
+                database_unavailable_event=outage_event,
+            ),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+    finally:
+        await client.aclose()
+
+    persisted = await context.collection.find_one(
+        {"_id": fixture["document_id"]}
+    )
+    assert result is ProcessingResult.RESULT_NOT_CONFIRMED
+    assert outage_event.is_set(), (
+        "the supervisor must observe DB unavailability even when the processor "
+        "returns RESULT_NOT_CONFIRMED"
+    )
+    assert persisted["status"] == expected_status
+    assert persisted["attempt_count"] == 1
+    assert persisted["processing_cycle_id"] == claimed.processing_cycle_id
+    assert controlled_repository.write_attempts == 1
+    assert controlled_repository.observation_reads == 1
+    assert controlled_repository.exhaustion_writes == 0
+    assert len(requests) == 1
+    assert await context.gridfs.read(fixture["file_id"]) == fixture["pdf_bytes"]
+    if not apply_write:
+        clock.now += timedelta(seconds=61)
+        successor = await repository.recover_expired_processing(
+            f"worker-u472-successor-{uuid4()}"
+        )
+        assert successor is not None
+        assert successor.id == claimed.id
+        assert successor.fencing_token != claimed.fencing_token
+        assert successor.processing_cycle_id == claimed.processing_cycle_id
+        assert successor.attempt_count == 1
