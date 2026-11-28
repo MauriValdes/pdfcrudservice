@@ -17,7 +17,7 @@ from src.api.pdf_validation import PdfValidationExecutor, validate_pdf_upload
 from src.schemas.document import DocumentReceipt, DocumentResponse
 from src.core.exceptions import AppError, DatabaseUnavailableError
 from src.database.mongodb import db_connection
-from src.repository.document_repository import DocumentRepository, InvalidObjectIdError
+from src.repository.document_repository import DocumentRepository
 from src.services.document_service import (
     DocumentService,
     UploadFinalizationRejectedError,
@@ -229,44 +229,4 @@ async def get_document_by_id(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Error al obtener documento"
-        )
-
-
-# 5. DELETE: Borrar un documento por ID
-@router.delete(
-    "/{document_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-)
-async def delete_document_by_id(
-    document_id: str,
-    service: DocumentService = Depends(get_document_service),
-):
-    """Elimina un documento por su ID.
-
-    Returns 204 No Content en éxito.
-    Returns 404 Not Found si el documento no existe.
-    """
-    try:
-        await service.delete_document(document_id)
-        return None
-    except InvalidObjectIdError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e)
-        )
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(e)
-        )
-    except HTTPException:
-        raise
-    except AppError:
-        # Indisponibilidad de MongoDB (503): el manejador central la traduce.
-        raise
-    except Exception as e:
-        logger.error(f"Error al eliminar documento {document_id}: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Error al eliminar documento"
         )

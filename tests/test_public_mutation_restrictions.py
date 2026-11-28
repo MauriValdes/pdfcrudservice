@@ -45,12 +45,12 @@ PATCH_BODIES = [
 
 
 @pytest.fixture
-def patch_client():
+def mutation_client():
     resolver_calls = []
 
     def unexpected_service_resolution():
         resolver_calls.append(True)
-        raise AssertionError("PATCH no debe resolver DocumentService")
+        raise AssertionError("La mutación pública no debe resolver DocumentService")
 
     previous_override = app.dependency_overrides.get(get_document_service)
     app.dependency_overrides[get_document_service] = unexpected_service_resolution
@@ -64,8 +64,8 @@ def patch_client():
 
 @pytest.mark.parametrize("path_id", [str(ObjectId()), "invalid-id"])
 @pytest.mark.parametrize("body", PATCH_BODIES)
-def test_public_patch_is_not_routed_for_any_id_or_body(patch_client, path_id, body):
-    client, resolver_calls = patch_client
+def test_public_patch_is_not_routed_for_any_id_or_body(mutation_client, path_id, body):
+    client, resolver_calls = mutation_client
     request_args = {}
     if isinstance(body, dict):
         request_args["json"] = body
@@ -83,3 +83,25 @@ def test_patch_is_absent_from_document_openapi_operations():
     operation = app.openapi()["paths"]["/documents/{document_id}"]
 
     assert "patch" not in operation
+
+
+@pytest.mark.parametrize("path_id", [str(ObjectId()), "invalid-id"])
+@pytest.mark.parametrize("body", [None, {"reason": "client request"}])
+def test_public_delete_is_not_routed_for_any_id_or_body(
+    mutation_client, path_id, body
+):
+    client, resolver_calls = mutation_client
+
+    if body is None:
+        response = client.delete(f"/documents/{path_id}")
+    else:
+        response = client.request("DELETE", f"/documents/{path_id}", json=body)
+
+    assert response.status_code == 405
+    assert resolver_calls == []
+
+
+def test_delete_is_absent_from_document_openapi_operations():
+    operation = app.openapi()["paths"]["/documents/{document_id}"]
+
+    assert "delete" not in operation

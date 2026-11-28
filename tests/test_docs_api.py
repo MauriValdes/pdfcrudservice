@@ -14,7 +14,7 @@ from src.api.pdf_validation import PdfValidationExecutor
 from src.schemas.document import DocumentResponse
 from src.database.mongodb import db_connection
 from src.config.config import settings
-from src.repository.document_repository import DocumentRepository, InvalidObjectIdError
+from src.repository.document_repository import DocumentRepository
 
 
 def make_valid_pdf() -> bytes:
@@ -157,41 +157,11 @@ def test_get_document_by_id_returns_404(client, mock_service):
     assert response.status_code == 404
 
 
-def test_delete_document_returns_204(client, mock_service):
-    mock_service.delete_document.return_value = True
-    response = client.delete("/documents/test-id")
-    assert response.status_code == 204
-
-
-def test_delete_document_not_found(client, mock_service):
-    mock_service.delete_document.side_effect = ValueError("El documento no existe")
-    response = client.delete("/documents/nonexistent-id")
-    assert response.status_code == 404
-
-
 def test_get_document_by_id_invalid_objectid_returns_400(client, mock_service):
     """ObjectId inválido en GET /documents/{id} debe devolver 400."""
     response = client.get("/documents/id-invalido")
     assert response.status_code == 400
     assert response.json()["detail"] == "Identificador de documento inválido"
-
-
-def test_delete_document_invalid_objectid_returns_400(client, mock_service):
-    """ObjectId inválido en DELETE /documents/{id} debe devolver 400."""
-    mock_service.delete_document.side_effect = InvalidObjectIdError(
-        "Identificador de documento inválido"
-    )
-    response = client.delete("/documents/id-invalido")
-    assert response.status_code == 400
-    assert response.json()["detail"] == "Identificador de documento inválido"
-
-
-def test_delete_document_valid_objectid_not_found_returns_404(client, mock_service):
-    """ObjectId válido inexistente en DELETE devuelve 404."""
-    valid_id = str(ObjectId())
-    mock_service.delete_document.side_effect = ValueError("El documento no existe")
-    response = client.delete(f"/documents/{valid_id}")
-    assert response.status_code == 404
 
 
 def test_get_all_documents_unexpected_error_returns_500_generic(
@@ -222,21 +192,6 @@ def test_get_document_by_id_unexpected_error_returns_500_generic(
     body = response.json()
     assert body["detail"] == "Error al obtener documento"
     assert "Detalle técnico interno de MongoDB" not in body["detail"]
-
-
-def test_delete_document_unexpected_error_returns_500_generic(
-    client, mock_service
-):
-    """DELETE /documents/{id} ante error inesperado devuelve 500 sin detalles internos."""
-    valid_id = str(ObjectId())
-    mock_service.delete_document.side_effect = Exception(
-        "Fallo de escritura en MongoDB collection"
-    )
-    response = client.delete(f"/documents/{valid_id}")
-    assert response.status_code == 500
-    body = response.json()
-    assert body["detail"] == "Error al eliminar documento"
-    assert "Fallo de escritura en MongoDB collection" not in body["detail"]
 
 
 def test_unexpected_errors_log_technical_detail(client, mock_service, caplog):
@@ -370,8 +325,8 @@ def _mock_collection_raising(operation: str, error: Exception):
     return mock_collection
 
 
-def test_endpoints_return_503_when_db_is_none(client, monkeypatch):
-    """Con MongoDB caído, PATCH se rechaza por routing sin resolver dependencias."""
+def test_public_mutations_return_405_when_db_is_none(client, monkeypatch):
+    """PATCH y DELETE se rechazan por routing antes de depender de MongoDB."""
     _patch_db_connection(monkeypatch, None, connected=False)
     valid_id = str(ObjectId())
     files = {"file": ("test.pdf", PDF_BYTES, "application/pdf")}
@@ -385,7 +340,7 @@ def test_endpoints_return_503_when_db_is_none(client, monkeypatch):
     assert client.patch(
         f"/documents/{valid_id}", json={"status": "completed"}
     ).status_code == 405
-    assert client.delete(f"/documents/{valid_id}").status_code == 503
+    assert client.delete(f"/documents/{valid_id}").status_code == 405
 
 
 @pytest.mark.parametrize(
@@ -436,18 +391,6 @@ def test_upload_pdf_returns_503_when_mongodb_fails_mid_flow(client, monkeypatch)
     response = client.post("/documents/", files=files)
     assert response.status_code == 503
     assert "El documento ya existe" not in response.json()["detail"]
-
-
-def test_delete_returns_503_on_connectivity_error(client, monkeypatch):
-    """DELETE /documents/{id} con delete_one fallando por conectividad -> 503."""
-    mock_db = _mock_db_with_collection(
-        _mock_collection_raising("delete_one", ServerSelectionTimeoutError("simulado"))
-    )
-    _patch_db_connection(monkeypatch, mock_db, connected=True)
-
-    response = client.delete(f"/documents/{str(ObjectId())}")
-    assert response.status_code == 503
-    assert "base de datos" in response.json()["detail"]
 
 
 def test_fast_fail_skips_db_operations_when_not_connected(client, monkeypatch):
