@@ -55,6 +55,7 @@ class DocumentResponse(BaseModel):
             "No se pudo procesar el archivo PDF.",
             "Se agotaron los intentos de procesamiento.",
             "Se agotó el tiempo disponible para el procesamiento.",
+            "No se pudo completar el procesamiento debido a un problema técnico del servicio.",
         }
     )
     GENERIC_PUBLIC_FAILURE: ClassVar[str] = "No se pudo procesar el documento PDF."

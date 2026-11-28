@@ -142,6 +142,15 @@ def test_failed_allows_only_approved_public_messages(message):
     assert response.error_message == message
 
 
+def test_failed_allows_approved_terminal_technical_message():
+    message = "No se pudo completar el procesamiento debido a un problema técnico del servicio."
+    response = DocumentResponse.for_public_read(
+        **document_data("failed", error_message=message)
+    )
+
+    assert response.error_message == message
+
+
 @pytest.mark.parametrize(
     "message",
     [
