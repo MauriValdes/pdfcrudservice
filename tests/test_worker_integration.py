@@ -2992,6 +2992,143 @@ async def test_cycle_window_exhausts_atomically_while_breaker_is_open(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("scenario", "status_code", "failure_code", "retry_after"),
+    [
+        ("http-429", 429, "ms2_http_429", "5"),
+        ("http-500", 500, "ms2_http_500", None),
+        ("http-502", 502, "ms2_http_502", None),
+        ("http-504", 504, "ms2_http_504", None),
+        ("timeout", None, "ms2_timeout", None),
+        ("connection-dns", None, "ms2_connection_error", None),
+    ],
+    ids=[
+        "http-429-retry-after",
+        "http-500",
+        "http-502",
+        "http-504",
+        "timeout",
+        "connection-dns",
+    ],
+)
+@pytest.mark.asyncio
+async def test_transient_ms2_errors_persist_retry_state_without_immediate_retry(
+    worker_integration_context,
+    monkeypatch,
+    scenario,
+    status_code,
+    failure_code,
+    retry_after,
+):
+    context = worker_integration_context
+    clock = _freeze_worker_clock(monkeypatch, _current_bson_utc())
+    fixture = await _create_pending_pdf(context, f"transient-{scenario}")
+    repository = ProcessingRepository(context.db)
+    claimed = await repository.claim_pending(f"worker-u471-{scenario}")
+    assert claimed is not None
+    assert claimed.id == str(fixture["document_id"])
+    assert claimed.attempt_count == 0
+
+    requests = []
+
+    async def transport_handler(request):
+        requests.append(request)
+        if scenario == "timeout":
+            raise httpx.ReadTimeout("controlled MS2 timeout")
+        if scenario == "connection-dns":
+            raise httpx.ConnectError("controlled MS2 connection failure")
+        headers = {"Retry-After": retry_after} if retry_after is not None else {}
+        return httpx.Response(
+            status_code,
+            headers=headers,
+            json={"detail": "private transient upstream detail"},
+        )
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(transport_handler)
+    )
+    operation_counts = Counter()
+
+    class _ObservedRepository:
+        def __getattr__(self, name):
+            operation = getattr(repository, name)
+            if name not in {
+                "schedule_transient_retry",
+                "fail_processing",
+                "fail_exhausted_processing",
+                "complete_processing",
+                "release_for_circuit_open",
+            }:
+                return operation
+
+            async def observe_operation(*args, **kwargs):
+                operation_counts[name] += 1
+                return await operation(*args, **kwargs)
+
+            return observe_operation
+
+    observed_repository = _ObservedRepository()
+    circuit_breaker = CircuitBreaker()
+    try:
+        result = await asyncio.wait_for(
+            _process_with_breaker(
+                context,
+                observed_repository,
+                claimed,
+                client,
+                circuit_breaker,
+            ),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+    finally:
+        await client.aclose()
+
+    persisted = await context.collection.find_one(
+        {"_id": fixture["document_id"]}
+    )
+    retry_delay = 5 if scenario == "http-429" else 1
+    expected_retry_at = clock.now + timedelta(seconds=retry_delay)
+    cycle_started_at = _bson_utc(claimed.processing_cycle_started_at)
+
+    assert result is ProcessingResult.RETRY_SCHEDULED
+    assert persisted["status"] == "pending"
+    assert persisted["last_error"] == failure_code
+    assert persisted["attempt_count"] == 1
+    assert _bson_utc(persisted["last_attempt_at"]) == clock.now
+    assert _bson_utc(persisted["next_retry_at"]) == expected_retry_at
+    assert clock.now < _bson_utc(persisted["next_retry_at"])
+    assert _bson_utc(persisted["next_retry_at"]) <= (
+        cycle_started_at + timedelta(minutes=10)
+    )
+    assert persisted["processing_cycle_id"] == claimed.processing_cycle_id
+    assert _bson_utc(persisted["processing_cycle_started_at"]) == (
+        cycle_started_at
+    )
+    for field in (
+        "worker_id",
+        "fencing_token",
+        "lease_until",
+        "heartbeat_at",
+    ):
+        assert persisted.get(field) is None
+    for field in (
+        "error_message",
+        "failed_at",
+        "completed_at",
+        "content",
+        "page_count",
+    ):
+        assert persisted.get(field) is None
+    assert operation_counts == Counter({"schedule_transient_retry": 1})
+    assert len(requests) == 1
+    assert circuit_breaker.state is CircuitBreakerState.CLOSED
+    assert await repository.claim_pending(
+        f"worker-u471-no-immediate-retry-{scenario}"
+    ) is None
+    assert await context.gridfs.read(fixture["file_id"]) == fixture["pdf_bytes"]
+
+
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_missing_gridfs_original_fails_claim_without_attempt_or_http(
     worker_integration_context,
