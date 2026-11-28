@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 from bson import ObjectId
-from gridfs.errors import NoFile
+from gridfs.errors import CorruptGridFile, NoFile
 from pymongo.errors import (
     AutoReconnect,
     ConnectionFailure,
@@ -141,6 +141,7 @@ def _dependencies(*, pdf_bytes=b"%PDF-test", extraction=None):
         record_ms2_attempt=AsyncMock(return_value=1),
         complete_processing=AsyncMock(return_value=True),
         fail_processing=AsyncMock(),
+        fail_missing_original=AsyncMock(return_value=True),
         fail_exhausted_processing=AsyncMock(),
         schedule_transient_retry=AsyncMock(),
         release_for_circuit_open=AsyncMock(return_value=True),
@@ -494,6 +495,7 @@ async def test_lease_loss_during_real_safe_read_prevents_authorization():
     repository.record_ms2_attempt.assert_not_awaited()
     ms2.extract.assert_not_awaited()
     repository.complete_processing.assert_not_awaited()
+    repository.fail_missing_original.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1474,16 +1476,27 @@ async def test_confirmed_permanent_failure_wins_concurrent_heartbeat_completion(
     repository.complete_processing.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        AutoReconnect("temporary GridFS read failure"),
+        DatabaseUnavailableError("GridFS temporarily unavailable"),
+        CorruptGridFile("GridFS chunks are corrupt"),
+    ],
+    ids=["temporary-driver-error", "database-unavailable", "corrupt-gridfs"],
+)
 @pytest.mark.asyncio
-async def test_gridfs_read_error_propagates_without_consuming_attempt(monkeypatch):
+async def test_gridfs_read_error_propagates_without_consuming_attempt(
+    monkeypatch,
+    error,
+):
     processor = _load_processor()
     _run_inline(monkeypatch, processor)
     document = _document()
     repository, gridfs, ms2 = _dependencies()
-    error = NoFile("missing claimed PDF")
     processor.read_claimed_pdf.side_effect = error
 
-    with pytest.raises(NoFile) as raised:
+    with pytest.raises(type(error)) as raised:
         await _process(
             processor,
             document,
@@ -1496,6 +1509,248 @@ async def test_gridfs_read_error_propagates_without_consuming_attempt(monkeypatc
     repository.record_ms2_attempt.assert_not_awaited()
     ms2.extract.assert_not_awaited()
     repository.complete_processing.assert_not_awaited()
+    repository.fail_missing_original.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("attempt_count", "last_attempt_at"),
+    [
+        (0, None),
+        (2, datetime(2026, 1, 2, 1, 0, 0, tzinfo=timezone.utc)),
+    ],
+    ids=["first-extraction", "prior-extraction-history"],
+)
+@pytest.mark.asyncio
+async def test_confirmed_missing_original_fails_without_authorizing_extraction(
+    monkeypatch,
+    attempt_count,
+    last_attempt_at,
+):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document(
+        attempt_count=attempt_count,
+        last_attempt_at=last_attempt_at,
+    )
+    repository, gridfs, ms2 = _dependencies()
+    processor.read_claimed_pdf.side_effect = NoFile("missing original record")
+    events = []
+    breaker = _RecordingCircuitBreaker(events)
+
+    outcome = await _process(
+        processor,
+        document,
+        processing_repository=repository,
+        gridfs_repository=gridfs,
+        ms2_client=ms2,
+        circuit_breaker=breaker,
+    )
+
+    assert outcome is processor.ProcessingResult.FAILED_TECHNICAL
+    repository.fail_missing_original.assert_awaited_once_with(
+        document.id,
+        document.worker_id,
+        document.fencing_token,
+        document.processing_cycle_id,
+        file_id=document.file_id,
+        expected_attempt_count=attempt_count,
+        expected_last_attempt_at=last_attempt_at,
+    )
+    repository.record_ms2_attempt.assert_not_awaited()
+    ms2.extract.assert_not_awaited()
+    repository.complete_processing.assert_not_awaited()
+    repository.fail_processing.assert_not_awaited()
+    repository.fail_exhausted_processing.assert_not_awaited()
+    repository.schedule_transient_retry.assert_not_awaited()
+    repository.release_for_circuit_open.assert_not_awaited()
+    assert events == [("admit",), ("release",)]
+    assert breaker.state is CircuitBreakerState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_rejected_missing_original_transition_remains_unconfirmed(monkeypatch):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    processor.read_claimed_pdf.side_effect = NoFile("missing original record")
+    repository.fail_missing_original.return_value = False
+
+    outcome = await _process(
+        processor,
+        document,
+        processing_repository=repository,
+        gridfs_repository=gridfs,
+        ms2_client=ms2,
+    )
+
+    assert outcome is processor.ProcessingResult.RESULT_NOT_CONFIRMED
+    repository.fail_missing_original.assert_awaited_once()
+    repository.record_ms2_attempt.assert_not_awaited()
+    ms2.extract.assert_not_awaited()
+    repository.fail_processing.assert_not_awaited()
+    repository.fail_exhausted_processing.assert_not_awaited()
+    repository.schedule_transient_retry.assert_not_awaited()
+    repository.release_for_circuit_open.assert_not_awaited()
+
+
+@pytest.mark.parametrize("applied", [True, False], ids=["applied", "not-applied"])
+@pytest.mark.asyncio
+async def test_ambiguous_missing_original_transition_is_observed_once(
+    monkeypatch,
+    applied,
+):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    processor.read_claimed_pdf.side_effect = NoFile("missing original record")
+    repository.fail_missing_original.side_effect = AutoReconnect(
+        "ambiguous missing-original transition acknowledgement"
+    )
+    repository.observe_transition_state.return_value = (
+        {
+            "_id": document.id,
+            "status": "failed",
+            "processing_cycle_id": document.processing_cycle_id,
+            "worker_id": document.worker_id,
+            "fencing_token": document.fencing_token,
+            "file_id": document.file_id,
+            "attempt_count": document.attempt_count,
+            "last_attempt_at": document.last_attempt_at,
+            "last_error": "pdf_original_missing",
+        }
+        if applied
+        else None
+    )
+
+    outcome = await _process(
+        processor,
+        document,
+        processing_repository=repository,
+        gridfs_repository=gridfs,
+        ms2_client=ms2,
+    )
+
+    assert outcome is processor.ProcessingResult.RESULT_NOT_CONFIRMED
+    repository.fail_missing_original.assert_awaited_once()
+    repository.observe_transition_state.assert_awaited_once()
+    repository.record_ms2_attempt.assert_not_awaited()
+    ms2.extract.assert_not_awaited()
+    repository.fail_processing.assert_not_awaited()
+    repository.fail_exhausted_processing.assert_not_awaited()
+    repository.schedule_transient_retry.assert_not_awaited()
+    repository.release_for_circuit_open.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_missing_original_transition_waits_for_inflight_heartbeat(
+    monkeypatch,
+):
+    processor = _load_processor()
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    read_started = asyncio.Event()
+    release_missing_read = asyncio.Event()
+    periodic_renewal_started = asyncio.Event()
+    release_periodic_renewal = asyncio.Event()
+    periodic_renewal_finished = asyncio.Event()
+    transition_write_started = asyncio.Event()
+    release_transition_acknowledgement = asyncio.Event()
+    transition_acknowledgement_returned = asyncio.Event()
+    renewals = 0
+
+    async def renew(*_args):
+        nonlocal renewals
+        renewals += 1
+        if renewals == 1:
+            return True
+        periodic_renewal_started.set()
+        await release_periodic_renewal.wait()
+        periodic_renewal_finished.set()
+        return True
+
+    async def read_missing_original(*_args, **_kwargs):
+        read_started.set()
+        await release_missing_read.wait()
+        raise NoFile("missing original record")
+
+    async def persist_missing_original(*_args, **_kwargs):
+        transition_write_started.set()
+        await release_transition_acknowledgement.wait()
+        transition_acknowledgement_returned.set()
+        return True
+
+    repository.renew_processing_lease.side_effect = renew
+    repository.fail_missing_original.side_effect = persist_missing_original
+    events = []
+    breaker = _RecordingCircuitBreaker(events)
+    _run_with_fast_heartbeat(monkeypatch, processor)
+    processor.read_claimed_pdf.side_effect = read_missing_original
+    task = asyncio.create_task(
+        _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+            circuit_breaker=breaker,
+        )
+    )
+    try:
+        await asyncio.wait_for(read_started.wait(), timeout=1.0)
+        await asyncio.wait_for(
+            periodic_renewal_started.wait(),
+            timeout=1.0,
+        )
+        release_missing_read.set()
+        transition_waiter = asyncio.create_task(
+            transition_write_started.wait()
+        )
+        try:
+            done, _ = await asyncio.wait(
+                {task, transition_waiter},
+                timeout=1.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            assert done, "missing-original handling neither transitioned nor ended"
+            if task in done:
+                # Before the new path exists, NoFile escapes directly. Surface
+                # that RED behavior rather than reporting an event timeout.
+                await task
+            assert transition_waiter in done
+        finally:
+            if not transition_waiter.done():
+                transition_waiter.cancel()
+            await asyncio.gather(transition_waiter, return_exceptions=True)
+        assert not periodic_renewal_finished.is_set()
+        release_transition_acknowledgement.set()
+        await asyncio.wait_for(
+            transition_acknowledgement_returned.wait(),
+            timeout=1.0,
+        )
+        assert not task.done()
+        release_periodic_renewal.set()
+        await asyncio.wait_for(
+            periodic_renewal_finished.wait(),
+            timeout=1.0,
+        )
+        outcome = await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        release_missing_read.set()
+        release_transition_acknowledgement.set()
+        release_periodic_renewal.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert outcome is processor.ProcessingResult.FAILED_TECHNICAL
+    assert repository.fail_missing_original.await_count == 1
+    assert repository.observe_transition_state.await_count == 0
+    assert repository.record_ms2_attempt.await_count == 0
+    assert ms2.extract.await_count == 0
+    assert events == [("admit",), ("release",)]
+    assert breaker.state is CircuitBreakerState.CLOSED
 
 
 @pytest.mark.asyncio
@@ -2387,6 +2642,7 @@ async def test_ownership_loss_during_pdf_read_releases_half_open_permit(
 
     repository.record_ms2_attempt.assert_not_awaited()
     ms2.extract.assert_not_awaited()
+    repository.fail_missing_original.assert_not_awaited()
     assert breaker.state is CircuitBreakerState.HALF_OPEN
     assert isinstance(breaker.admit(), Admitted)
 

@@ -33,7 +33,9 @@ _TRANSITION_OBSERVATION_FIELDS = (
     "processing_cycle_id",
     "worker_id",
     "fencing_token",
+    "file_id",
     "attempt_count",
+    "last_attempt_at",
     "content",
     "page_count",
     "last_error",
@@ -180,6 +182,7 @@ _FAILURE_PUBLIC_MESSAGES = {
     "ms2_http_403": _TECHNICAL_FAILURE_PUBLIC_MESSAGE,
     "ms2_http_404": _TECHNICAL_FAILURE_PUBLIC_MESSAGE,
     "ms2_http_unclassified": _TECHNICAL_FAILURE_PUBLIC_MESSAGE,
+    "pdf_original_missing": _TECHNICAL_FAILURE_PUBLIC_MESSAGE,
 }
 
 _EXHAUSTION_PUBLIC_MESSAGES = {
@@ -908,6 +911,175 @@ class ProcessingRepository:
                     "error_message",
                     "last_error",
                     "failed_at",
+                ]
+            },
+        ]
+
+        try:
+            result = await self.collection.update_one(
+                query,
+                update,
+                upsert=False,
+            )
+        except _UNAVAILABLE_ERRORS as error:
+            raise DatabaseUnavailableError() from error
+
+        return result.matched_count == 1
+
+    async def fail_missing_original(
+        self,
+        document_id: str,
+        worker_id: str,
+        fencing_token: str,
+        processing_cycle_id: str,
+        file_id: ObjectId,
+        expected_attempt_count: int,
+        expected_last_attempt_at: datetime | None,
+    ) -> bool:
+        """Fail a claimed document when its original GridFS record is absent."""
+        if not isinstance(document_id, str) or not ObjectId.is_valid(document_id):
+            raise ValueError("Identificador de documento inválido")
+        if not isinstance(worker_id, str) or not worker_id:
+            raise ValueError("Identificador de worker inválido")
+        if not isinstance(fencing_token, str) or not fencing_token:
+            raise ValueError("Token de fencing inválido")
+        if not isinstance(processing_cycle_id, str) or not processing_cycle_id:
+            raise ValueError("Identificador de ciclo inválido")
+        if not isinstance(file_id, ObjectId):
+            raise ValueError("Identificador GridFS inválido")
+        if (
+            type(expected_attempt_count) is not int
+            or not 0 <= expected_attempt_count <= 5
+        ):
+            raise ValueError("Contador esperado de intentos inválido")
+
+        normalized_last_attempt_at = None
+        if expected_last_attempt_at is not None:
+            if not isinstance(expected_last_attempt_at, _DATETIME_TYPE):
+                raise ValueError("last_attempt_at debe ser datetime o None")
+            try:
+                if (
+                    expected_last_attempt_at.tzinfo is None
+                    or expected_last_attempt_at.utcoffset() is None
+                ):
+                    raise ValueError(
+                        "last_attempt_at debe incluir timezone"
+                    )
+                normalized_last_attempt_at = (
+                    expected_last_attempt_at.astimezone(timezone.utc)
+                )
+            except (OverflowError, TypeError, ValueError) as error:
+                raise ValueError(
+                    "last_attempt_at debe incluir timezone válido"
+                ) from error
+            normalized_last_attempt_at = normalized_last_attempt_at.replace(
+                microsecond=(
+                    normalized_last_attempt_at.microsecond // 1000
+                )
+                * 1000
+            )
+
+        object_id = ObjectId(document_id)
+        captured_now = datetime.now(timezone.utc)
+        now = captured_now.replace(
+            microsecond=(captured_now.microsecond // 1000) * 1000
+        )
+        operation_guards = [
+            {"$eq": [{"$type": "$file_id"}, "objectId"]},
+            {"$eq": ["$file_id", file_id]},
+        ]
+        if expected_attempt_count == 0:
+            operation_guards.append(
+                {
+                    "$or": [
+                        {"$eq": [{"$type": "$attempt_count"}, "missing"]},
+                        {
+                            "$and": [
+                                {
+                                    "$in": [
+                                        {"$type": "$attempt_count"},
+                                        ["int", "long"],
+                                    ]
+                                },
+                                {"$eq": ["$attempt_count", 0]},
+                            ]
+                        },
+                    ]
+                }
+            )
+        else:
+            operation_guards.extend(
+                [
+                    {
+                        "$in": [
+                            {"$type": "$attempt_count"},
+                            ["int", "long"],
+                        ]
+                    },
+                    {"$eq": ["$attempt_count", expected_attempt_count]},
+                ]
+            )
+        if normalized_last_attempt_at is None:
+            operation_guards.append(
+                {
+                    "$in": [
+                        {"$type": "$last_attempt_at"},
+                        ["missing", "null"],
+                    ]
+                }
+            )
+        else:
+            operation_guards.extend(
+                [
+                    {"$eq": [{"$type": "$last_attempt_at"}, "date"]},
+                    {
+                        "$eq": [
+                            "$last_attempt_at",
+                            normalized_last_attempt_at,
+                        ]
+                    },
+                ]
+            )
+
+        query = _processing_terminal_query(
+            object_id,
+            worker_id,
+            fencing_token,
+            processing_cycle_id,
+            now,
+            operation_guards,
+        )
+        update = [
+            {
+                "$set": {
+                    "status": {"$literal": "failed"},
+                    "error_message": {
+                        "$literal": _FAILURE_PUBLIC_MESSAGES[
+                            "pdf_original_missing"
+                        ]
+                    },
+                    "last_error": {"$literal": "pdf_original_missing"},
+                    "failed_at": {"$literal": now},
+                    "updated_at": {
+                        "$max": [
+                            {
+                                "$ifNull": [
+                                    "$updated_at",
+                                    {"$literal": now},
+                                ]
+                            },
+                            {"$literal": now},
+                        ]
+                    },
+                }
+            },
+            {
+                "$unset": [
+                    "lease_until",
+                    "next_retry_at",
+                    "completed_at",
+                    "content",
+                    "page_count",
                 ]
             },
         ]

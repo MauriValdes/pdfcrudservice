@@ -4385,6 +4385,216 @@ async def test_fail_processing_claim_authorized_attempt_and_preserve_original_pd
     assert await gridfs.read(document["file_id"]) == document["pdf_bytes"]
 
 
+@pytest.mark.parametrize(
+    ("attempt_count", "last_attempt_at"),
+    [(0, MISSING), (3, FIXED_NOW)],
+    ids=["no-prior-attempt", "preserve-prior-attempt-history"],
+)
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fail_missing_original_preserves_attempt_history_and_file_reference(
+    testing_context,
+    monkeypatch,
+    attempt_count,
+    last_attempt_at,
+):
+    db, resources = testing_context
+    now = _freeze_claim_clock(monkeypatch)
+    fields = {}
+    expected_last_attempt_at = None
+    if last_attempt_at is not MISSING:
+        fields["last_attempt_at"] = last_attempt_at
+        expected_last_attempt_at = last_attempt_at
+    fixture = await _insert_processing_attempt_document(
+        db,
+        resources,
+        attempt_count=attempt_count,
+        fields=fields,
+    )
+    collection = db[settings.mongo_collection]
+    before = await collection.find_one({"_id": fixture["document_id"]})
+    file_id = before["file_id"]
+    last_attempt_at_was_present = "last_attempt_at" in before
+    last_attempt_at_before = before.get("last_attempt_at")
+
+    failed = await ProcessingRepository(db).fail_missing_original(
+        str(fixture["document_id"]),
+        fixture["worker_id"],
+        fixture["fencing_token"],
+        fixture["processing_cycle_id"],
+        file_id=file_id,
+        expected_attempt_count=attempt_count,
+        expected_last_attempt_at=expected_last_attempt_at,
+    )
+
+    persisted = await collection.find_one({"_id": fixture["document_id"]})
+    assert failed is True
+    assert persisted["status"] == DocumentStatus.FAILED.value
+    assert persisted["last_error"] == "pdf_original_missing"
+    assert persisted["error_message"] == (
+        "No se pudo completar el procesamiento debido a un problema técnico "
+        "del servicio."
+    )
+    assert _normalize_datetime(persisted["failed_at"]) == now
+    assert persisted["worker_id"] == fixture["worker_id"]
+    assert persisted["fencing_token"] == fixture["fencing_token"]
+    assert persisted["processing_cycle_id"] == fixture["processing_cycle_id"]
+    assert persisted["file_id"] == file_id
+    assert persisted["attempt_count"] == attempt_count
+    assert ("last_attempt_at" in persisted) is last_attempt_at_was_present
+    if not last_attempt_at_was_present:
+        assert "last_attempt_at" not in persisted
+    elif last_attempt_at_before is not None:
+        assert _normalize_datetime(
+            persisted["last_attempt_at"]
+        ) == _normalize_datetime(last_attempt_at_before)
+    else:
+        assert persisted["last_attempt_at"] is None
+    if last_attempt_at is not MISSING:
+        assert _normalize_datetime(
+            persisted["last_attempt_at"]
+        ) == _normalize_datetime(last_attempt_at)
+    assert "lease_until" not in persisted
+    assert "next_retry_at" not in persisted
+    assert "completed_at" not in persisted
+    assert "content" not in persisted
+    assert "page_count" not in persisted
+
+
+@pytest.mark.parametrize(
+    (
+        "case",
+        "document_changes",
+        "argument_changes",
+    ),
+    [
+        ("wrong-owner", {}, {"worker_id": "successor-worker"}),
+        ("wrong-fencing", {}, {"fencing_token": "successor-fence"}),
+        ("wrong-cycle", {}, {"processing_cycle_id": "successor-cycle"}),
+        (
+            "expired-lease",
+            {"lease_until": FIXED_NOW - timedelta(milliseconds=1)},
+            {},
+        ),
+        ("wrong-file-id", {}, {"file_id": ObjectId()}),
+        ("changed-attempt-count", {"attempt_count": 3}, {}),
+        (
+            "changed-last-attempt",
+            {"last_attempt_at": FIXED_NOW + timedelta(milliseconds=1)},
+            {},
+        ),
+    ],
+)
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fail_missing_original_rejects_stale_terminal_guards_unchanged(
+    testing_context,
+    monkeypatch,
+    case,
+    document_changes,
+    argument_changes,
+):
+    db, resources = testing_context
+    _freeze_claim_clock(monkeypatch)
+    fixture = await _insert_processing_attempt_document(
+        db,
+        resources,
+        attempt_count=2,
+        fields={"last_attempt_at": FIXED_NOW},
+    )
+    collection = db[settings.mongo_collection]
+    before = await collection.find_one({"_id": fixture["document_id"]})
+    if document_changes:
+        update = await collection.update_one(
+            {"_id": fixture["document_id"]},
+            {"$set": document_changes},
+        )
+        assert update.matched_count == 1
+    unchanged = await collection.find_one({"_id": fixture["document_id"]})
+    arguments = {
+        "worker_id": fixture["worker_id"],
+        "fencing_token": fixture["fencing_token"],
+        "processing_cycle_id": fixture["processing_cycle_id"],
+        "file_id": before["file_id"],
+        "expected_attempt_count": 2,
+        "expected_last_attempt_at": FIXED_NOW,
+    }
+    arguments.update(argument_changes)
+
+    failed = await ProcessingRepository(db).fail_missing_original(
+        str(fixture["document_id"]),
+        arguments.pop("worker_id"),
+        arguments.pop("fencing_token"),
+        arguments.pop("processing_cycle_id"),
+        **arguments,
+    )
+
+    persisted = await collection.find_one({"_id": fixture["document_id"]})
+    assert failed is False, case
+    assert persisted == unchanged, case
+
+
+@pytest.mark.parametrize(
+    ("case", "field", "value", "unset"),
+    [
+        ("file-id-string", "file_id", "not-an-object-id", False),
+        ("file-id-array", "file_id", [ObjectId()], False),
+        ("attempt-count-bool", "attempt_count", True, False),
+        ("attempt-count-string", "attempt_count", "2", False),
+        ("last-attempt-string", "last_attempt_at", "not-a-date", False),
+        ("last-attempt-bool", "last_attempt_at", False, False),
+        ("last-attempt-null", "last_attempt_at", None, False),
+        ("last-attempt-missing", "last_attempt_at", None, True),
+    ],
+)
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fail_missing_original_rejects_incompatible_bson_guards_unchanged(
+    testing_context,
+    monkeypatch,
+    case,
+    field,
+    value,
+    unset,
+):
+    db, resources = testing_context
+    _freeze_claim_clock(monkeypatch)
+    fixture = await _insert_processing_attempt_document(
+        db,
+        resources,
+        attempt_count=2,
+        fields={"last_attempt_at": FIXED_NOW},
+    )
+    collection = db[settings.mongo_collection]
+    before = await collection.find_one({"_id": fixture["document_id"]})
+    if unset:
+        update = await collection.update_one(
+            {"_id": fixture["document_id"]},
+            {"$unset": {field: ""}},
+        )
+    else:
+        update = await collection.update_one(
+            {"_id": fixture["document_id"]},
+            {"$set": {field: value}},
+        )
+    assert update.matched_count == 1
+    unchanged = await collection.find_one({"_id": fixture["document_id"]})
+
+    failed = await ProcessingRepository(db).fail_missing_original(
+        str(fixture["document_id"]),
+        fixture["worker_id"],
+        fixture["fencing_token"],
+        fixture["processing_cycle_id"],
+        file_id=before["file_id"],
+        expected_attempt_count=2,
+        expected_last_attempt_at=FIXED_NOW,
+    )
+
+    persisted = await collection.find_one({"_id": fixture["document_id"]})
+    assert failed is False, case
+    assert persisted == unchanged, case
+
+
 async def _insert_completed_cleanup_candidate(
     db,
     resources,

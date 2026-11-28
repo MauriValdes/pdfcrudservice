@@ -8,6 +8,7 @@ from enum import Enum
 from numbers import Real
 
 from bson import ObjectId
+from gridfs.errors import NoFile
 from pymongo import timeout as pymongo_timeout
 from pymongo.errors import (
     AutoReconnect,
@@ -247,6 +248,29 @@ async def process_claimed_document(
             failure_code=failure_code,
         )
 
+    def matches_missing_original(
+        observed: dict[str, object] | None,
+    ) -> bool:
+        if not matches_terminal(
+            observed,
+            status="failed",
+            attempt_count=snapshot.attempt_count,
+            failure_code="pdf_original_missing",
+        ):
+            return False
+        assert observed is not None
+        if observed.get("file_id") != file_id:
+            return False
+        observed_last_attempt_at = observed.get("last_attempt_at")
+        if snapshot.last_attempt_at is None:
+            return observed_last_attempt_at is None
+        try:
+            return _bson_utc_milliseconds(
+                observed_last_attempt_at
+            ) == _bson_utc_milliseconds(snapshot.last_attempt_at)
+        except (OverflowError, TypeError, ValueError):
+            return False
+
     def matches_pending_release(
         observed: dict[str, object] | None,
         *,
@@ -448,11 +472,31 @@ async def process_claimed_document(
             permit = admission.permit
             permit_pending = True
 
-            pdf_bytes = await read_claimed_pdf(
-                snapshot,
-                processing_repository=processing_repository,
-                gridfs_repository=gridfs_repository,
-            )
+            try:
+                pdf_bytes = await read_claimed_pdf(
+                    snapshot,
+                    processing_repository=processing_repository,
+                    gridfs_repository=gridfs_repository,
+                )
+            except NoFile:
+                resolution = await resolve_transition(
+                    "fail_missing_original",
+                    lambda: processing_repository.fail_missing_original(
+                        document_id,
+                        worker_id,
+                        fencing_token,
+                        processing_cycle_id,
+                        file_id=file_id,
+                        expected_attempt_count=snapshot.attempt_count,
+                        expected_last_attempt_at=snapshot.last_attempt_at,
+                    ),
+                    matches_missing_original,
+                )
+                return (
+                    ProcessingResult.FAILED_TECHNICAL
+                    if resolution is _TransitionResolution.ACKNOWLEDGED
+                    else ProcessingResult.RESULT_NOT_CONFIRMED
+                )
 
             attempt_number = await processing_repository.record_ms2_attempt(
                 document_id,

@@ -2989,3 +2989,96 @@ async def test_cycle_window_exhausts_atomically_while_breaker_is_open(
         assert await context.gridfs.read(target["file_id"]) == target["pdf_bytes"]
     finally:
         await client.aclose()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_missing_gridfs_original_fails_claim_without_attempt_or_http(
+    worker_integration_context,
+):
+    context = worker_integration_context
+    fixture = await _create_pending_pdf(context, "u463-missing-original")
+    repository = ProcessingRepository(context.db)
+    claimed = await repository.claim_pending(
+        f"worker-u463-missing-{uuid4()}"
+    )
+    assert claimed is not None
+    assert claimed.id == str(fixture["document_id"])
+    assert claimed.file_id == fixture["file_id"]
+    assert claimed.attempt_count == 0
+
+    removed_file_record = await context.db["fs.files"].delete_one(
+        {"_id": fixture["file_id"]}
+    )
+    assert removed_file_record.deleted_count == 1
+    assert await context.db["fs.files"].find_one(
+        {"_id": fixture["file_id"]}
+    ) is None
+    # A missing files record is sufficient evidence. Leave its own chunks in
+    # place during processing to prove the worker does not require or delete them.
+    assert await context.db["fs.chunks"].find_one(
+        {"files_id": fixture["file_id"]}
+    ) is not None
+
+    requests = []
+
+    async def transport_handler(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"content": _SUCCESS_CONTENT, "page_count": _SUCCESS_PAGE_COUNT},
+        )
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(transport_handler)
+    )
+    before_transition = await context.collection.find_one(
+        {"_id": fixture["document_id"]}
+    )
+    last_attempt_at_was_present = "last_attempt_at" in before_transition
+    last_attempt_at_before = before_transition.get("last_attempt_at")
+    try:
+        result = await asyncio.wait_for(
+            _process_with_breaker(
+                context,
+                repository,
+                claimed,
+                client,
+                CircuitBreaker(),
+            ),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        persisted = await context.collection.find_one(
+            {"_id": fixture["document_id"]}
+        )
+        assert result is ProcessingResult.FAILED_TECHNICAL
+        assert persisted["status"] == "failed"
+        assert persisted["last_error"] == "pdf_original_missing"
+        assert persisted["error_message"] == (
+            "No se pudo completar el procesamiento debido a un problema "
+            "técnico del servicio."
+        )
+        assert persisted["file_id"] == fixture["file_id"]
+        assert persisted["attempt_count"] == 0
+        assert ("last_attempt_at" in persisted) is last_attempt_at_was_present
+        if last_attempt_at_was_present:
+            assert persisted["last_attempt_at"] == last_attempt_at_before
+        assert persisted["worker_id"] == claimed.worker_id
+        assert persisted["fencing_token"] == claimed.fencing_token
+        assert persisted["processing_cycle_id"] == claimed.processing_cycle_id
+        assert persisted.get("lease_until") is None
+        assert persisted.get("next_retry_at") is None
+        assert requests == []
+        assert await context.db["fs.files"].find_one(
+            {"_id": fixture["file_id"]}
+        ) is None
+        assert await context.db["fs.chunks"].find_one(
+            {"files_id": fixture["file_id"]}
+        ) is not None
+    finally:
+        await client.aclose()
+        # The fixture deleted only this file's metadata to emulate absence.
+        # Remove its orphan chunks explicitly so fixture postflight is exact.
+        await context.db["fs.chunks"].delete_many(
+            {"files_id": fixture["file_id"]}
+        )
