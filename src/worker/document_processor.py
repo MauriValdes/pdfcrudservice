@@ -8,10 +8,12 @@ from enum import Enum
 from numbers import Real
 
 from bson import ObjectId
+from pymongo import timeout as pymongo_timeout
 from pymongo.errors import (
     AutoReconnect,
     ConnectionFailure,
     NetworkTimeout,
+    PyMongoError,
     ServerSelectionTimeoutError,
     WTimeoutError,
     WriteConcernError,
@@ -31,7 +33,7 @@ from src.worker.circuit_breaker import (
     RejectionReason,
 )
 from src.worker.error_classifier import DocumentAction, classify_ms2_error
-from src.worker.heartbeat import run_with_heartbeat
+from src.worker.heartbeat import _TransitionCoordinator, run_with_heartbeat
 from src.worker.ms2_client import (
     MS2Client,
     MS2HTTPError,
@@ -52,6 +54,8 @@ _AMBIGUOUS_DRIVER_ERRORS = (
     WriteConcernError,
     WTimeoutError,
 )
+_TRANSITION_WRITE_CSOT_SECONDS = 5.0
+_TRANSITION_OBSERVATION_TIMEOUT_SECONDS = 0.250
 
 
 class _TransitionResolution(Enum):
@@ -61,8 +65,14 @@ class _TransitionResolution(Enum):
     UNKNOWN = "UNKNOWN"
 
 
+class _TransitionBlocked(Exception):
+    """A transition was not started because ownership is uncertain."""
+
+
 def _is_ambiguous_transition_error(error: Exception) -> bool:
     """Classify only persistence failures that can hide an applied write."""
+    if isinstance(error, PyMongoError) and error.timeout is True:
+        return True
     if isinstance(error, _AMBIGUOUS_DRIVER_ERRORS):
         return True
     if not isinstance(error, DatabaseUnavailableError):
@@ -140,6 +150,7 @@ async def process_claimed_document(
         )
 
     snapshot = document.model_copy(deep=True)
+    transition_coordinator = _TransitionCoordinator()
 
     document_id = snapshot.id
     worker_id = snapshot.worker_id
@@ -281,50 +292,80 @@ async def process_claimed_document(
         write,
         expected_state,
     ) -> _TransitionResolution:
-        try:
-            acknowledged = await write()
-        except Exception as primary_error:
-            if not _is_ambiguous_transition_error(primary_error):
-                raise
+        if not transition_coordinator.begin_transition():
+            raise _TransitionBlocked
 
-            resolution = _TransitionResolution.UNKNOWN
+        try:
             try:
-                observed = await processing_repository.observe_transition_state(
-                    document_id,
-                    timeout_seconds=0.25,
-                )
+                with pymongo_timeout(_TRANSITION_WRITE_CSOT_SECONDS):
+                    acknowledged = await write()
             except asyncio.CancelledError:
                 raise
-            except Exception as observation_error:
-                if not (
-                    isinstance(
-                        observation_error,
-                        (TimeoutError, DatabaseUnavailableError),
-                    )
-                    or isinstance(observation_error, _AMBIGUOUS_DRIVER_ERRORS)
-                ):
+            except Exception as primary_error:
+                if not _is_ambiguous_transition_error(primary_error):
                     raise
-                observed = None
 
-            if observed is not None and expected_state(observed):
-                resolution = _TransitionResolution.OBSERVED_UNCONFIRMED
+                resolution = _TransitionResolution.UNKNOWN
+                observation_timeout = asyncio.timeout(
+                    _TRANSITION_OBSERVATION_TIMEOUT_SECONDS
+                )
+                try:
+                    # This scope starts only after the write's CSOT context has
+                    # exited, so the observation receives an independent budget.
+                    with pymongo_timeout(
+                        _TRANSITION_OBSERVATION_TIMEOUT_SECONDS
+                    ):
+                        async with observation_timeout:
+                            observed = (
+                                await processing_repository.observe_transition_state(
+                                    document_id,
+                                    timeout_seconds=(
+                                        _TRANSITION_OBSERVATION_TIMEOUT_SECONDS
+                                    ),
+                                )
+                            )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as observation_error:
+                    observation_timed_out = isinstance(
+                        observation_error,
+                        TimeoutError,
+                    )
+                    recognized_database_error = (
+                        isinstance(
+                            observation_error,
+                            (DatabaseUnavailableError, *_AMBIGUOUS_DRIVER_ERRORS),
+                        )
+                        or (
+                            isinstance(observation_error, PyMongoError)
+                            and observation_error.timeout is True
+                        )
+                    )
+                    if not (observation_timed_out or recognized_database_error):
+                        raise primary_error from observation_error
+                    observed = None
 
-            _logger.warning(
-                "Ambiguous processing transition resolved",
-                extra={
-                    "transition_resolution": resolution.value,
-                    "transition_operation": transition_operation,
-                    "document_id": document_id,
-                    "exception_type": type(primary_error).__name__,
-                },
+                if observed is not None and expected_state(observed):
+                    resolution = _TransitionResolution.OBSERVED_UNCONFIRMED
+
+                _logger.warning(
+                    "Ambiguous processing transition resolved",
+                    extra={
+                        "transition_resolution": resolution.value,
+                        "transition_operation": transition_operation,
+                        "document_id": document_id,
+                        "exception_type": type(primary_error).__name__,
+                    },
+                )
+                return resolution
+
+            return (
+                _TransitionResolution.ACKNOWLEDGED
+                if acknowledged
+                else _TransitionResolution.GUARD_REJECTED
             )
-            return resolution
-
-        return (
-            _TransitionResolution.ACKNOWLEDGED
-            if acknowledged
-            else _TransitionResolution.GUARD_REJECTED
-        )
+        finally:
+            await transition_coordinator.finish_transition()
 
     async def operation() -> ProcessingResult:
         permit = None
@@ -486,6 +527,8 @@ async def process_claimed_document(
             if resolution is _TransitionResolution.ACKNOWLEDGED:
                 return ProcessingResult.COMPLETED
             return ProcessingResult.RESULT_NOT_CONFIRMED
+        except _TransitionBlocked:
+            return ProcessingResult.RESULT_NOT_CONFIRMED
         except BaseException:
             primary_error = True
             raise
@@ -623,6 +666,10 @@ async def process_claimed_document(
 
         raise TypeError("MS2 classifier returned an unsupported action")
 
+    # Attach the per-acquisition coordinator to this private callback. This
+    # preserves run_with_heartbeat's public call signature and lets the
+    # supervisor use exactly the instance captured by resolve_transition().
+    setattr(operation, "_transition_coordinator", transition_coordinator)
     return await run_with_heartbeat(
         snapshot,
         processing_repository=processing_repository,

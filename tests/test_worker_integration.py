@@ -13,8 +13,8 @@ import httpx
 import pytest
 import pytest_asyncio
 from bson import ObjectId
-from pymongo import MongoClient
-from pymongo.errors import AutoReconnect
+from pymongo import MongoClient, timeout as pymongo_timeout
+from pymongo.errors import AutoReconnect, PyMongoError
 
 from src.config.config import MONGO_TEST_DATABASE, settings
 from src.database.mongodb import MongoDB
@@ -559,6 +559,493 @@ async def _wait_for_tasks(tasks, timeout=_FIXTURE_TIMEOUT_SECONDS):
         raise TimeoutError(
             f"{len(pending)} task(s) exceeded the {timeout}s safety timeout"
         )
+
+
+class _ConcurrentHeartbeatTransitionRepository:
+    """Gate a real periodic renewal around one real transition write."""
+
+    def __init__(
+        self,
+        repository,
+        *,
+        transition_operation,
+        lose_acknowledgement=False,
+    ):
+        self._repository = repository
+        self._transition_operation = transition_operation
+        self._lose_acknowledgement = lose_acknowledgement
+        self.renewal_calls = 0
+        self.transition_attempts = 0
+        self.transition_results = []
+        self.observation_reads = 0
+        self.compensating_writes = 0
+        self.http_request_started = asyncio.Event()
+        self.periodic_renewal_started = asyncio.Event()
+        self.allow_periodic_renewal = asyncio.Event()
+        self.periodic_renewal_finished = asyncio.Event()
+        self.periodic_renewal_result = None
+        self.transition_persisted = asyncio.Event()
+        self.allow_transition_response = asyncio.Event()
+        self.transition_cancelled = asyncio.Event()
+
+    def __getattr__(self, name):
+        return getattr(self._repository, name)
+
+    async def renew_processing_lease(
+        self,
+        document_id,
+        worker_id,
+        fencing_token,
+    ):
+        self.renewal_calls += 1
+        # Let all pre-HTTP ownership checks and any early periodic renewals
+        # finish normally. Gate a later renewal only after HTTP has started.
+        if not self.http_request_started.is_set():
+            return await self._repository.renew_processing_lease(
+                document_id,
+                worker_id,
+                fencing_token,
+            )
+        self.periodic_renewal_started.set()
+        await self.allow_periodic_renewal.wait()
+        result = await self._repository.renew_processing_lease(
+            document_id,
+            worker_id,
+            fencing_token,
+        )
+        self.periodic_renewal_result = result
+        self.periodic_renewal_finished.set()
+        return result
+
+    async def _run_transition(self, operation, *args):
+        if operation != self._transition_operation:
+            self.compensating_writes += 1
+            return await getattr(self._repository, operation)(*args)
+
+        self.transition_attempts += 1
+        result = await getattr(self._repository, operation)(*args)
+        self.transition_results.append(result)
+        self.transition_persisted.set()
+        try:
+            await self.allow_transition_response.wait()
+        except asyncio.CancelledError:
+            self.transition_cancelled.set()
+            raise
+        if self._lose_acknowledgement:
+            raise AutoReconnect("controlled concurrent acknowledgement loss")
+        return result
+
+    async def complete_processing(self, *args):
+        return await self._run_transition("complete_processing", *args)
+
+    async def schedule_transient_retry(self, *args):
+        return await self._run_transition("schedule_transient_retry", *args)
+
+    async def observe_transition_state(self, *args, **kwargs):
+        self.observation_reads += 1
+        return await self._repository.observe_transition_state(
+            *args,
+            **kwargs,
+        )
+
+    async def fail_processing(self, *args, **kwargs):
+        self.compensating_writes += 1
+        return await self._repository.fail_processing(*args, **kwargs)
+
+    async def fail_exhausted_processing(self, *args, **kwargs):
+        self.compensating_writes += 1
+        return await self._repository.fail_exhausted_processing(
+            *args,
+            **kwargs,
+        )
+
+    async def release_for_circuit_open(self, *args, **kwargs):
+        self.compensating_writes += 1
+        return await self._repository.release_for_circuit_open(
+            *args,
+            **kwargs,
+        )
+
+
+def _use_fast_real_heartbeat(monkeypatch):
+    """Keep the supervisor real while shortening only its test interval."""
+    from src.worker import document_processor, heartbeat
+
+    async def run_with_fast_heartbeat(document, **kwargs):
+        return await heartbeat.run_with_heartbeat(
+            document,
+            heartbeat_interval_seconds=0.002,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(
+        document_processor,
+        "run_with_heartbeat",
+        run_with_fast_heartbeat,
+    )
+
+
+async def _run_gated_transition(
+    context,
+    monkeypatch,
+    repository,
+    fixture,
+    *,
+    response_status,
+    response_json,
+):
+    _use_fast_real_heartbeat(monkeypatch)
+    claimed = await repository.claim_pending(
+        f"worker-u462-concurrent-{uuid4()}"
+    )
+    assert claimed is not None
+    assert claimed.id == str(fixture["document_id"])
+    request_started = asyncio.Event()
+    release_http_response = asyncio.Event()
+    requests = []
+
+    async def transport_handler(request):
+        requests.append(request)
+        repository.http_request_started.set()
+        request_started.set()
+        await release_http_response.wait()
+        return httpx.Response(
+            response_status,
+            headers={"Retry-After": "0"},
+            json=response_json,
+        )
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(transport_handler)
+    )
+    processing_task = asyncio.create_task(
+        _process_with_breaker(
+            context,
+            repository,
+            claimed,
+            client,
+            CircuitBreaker(),
+        )
+    )
+    return (
+        claimed,
+        client,
+        processing_task,
+        request_started,
+        release_http_response,
+        requests,
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_terminal_completion_ack_survives_concurrent_rejected_heartbeat(
+    worker_integration_context,
+    monkeypatch,
+):
+    context = worker_integration_context
+    fixture = await _create_pending_pdf(context, "u462-heartbeat-complete")
+    repository = _ConcurrentHeartbeatTransitionRepository(
+        ProcessingRepository(context.db),
+        transition_operation="complete_processing",
+    )
+    processing_task = client = None
+    try:
+        (
+            claimed,
+            client,
+            processing_task,
+            request_started,
+            release_http_response,
+            requests,
+        ) = await _run_gated_transition(
+            context,
+            monkeypatch,
+            repository,
+            fixture,
+            response_status=200,
+            response_json={
+                "content": _SUCCESS_CONTENT,
+                "page_count": _SUCCESS_PAGE_COUNT,
+            },
+        )
+        await asyncio.wait_for(
+            request_started.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        await asyncio.wait_for(
+            repository.periodic_renewal_started.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        release_http_response.set()
+        await asyncio.wait_for(
+            repository.transition_persisted.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        assert repository.transition_results == [True]
+        repository.allow_periodic_renewal.set()
+        await asyncio.wait_for(
+            repository.periodic_renewal_finished.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        assert repository.periodic_renewal_result is False
+        repository.allow_transition_response.set()
+        result = await asyncio.wait_for(
+            processing_task,
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+
+        persisted = await context.collection.find_one(
+            {"_id": fixture["document_id"]}
+        )
+        assert result is ProcessingResult.COMPLETED
+        assert repository.transition_attempts == 1
+        assert repository.periodic_renewal_finished.is_set()
+        assert repository.transition_cancelled.is_set() is False
+        assert repository.compensating_writes == 0
+        assert len(requests) == 1
+        assert persisted["status"] == "completed"
+        assert persisted["content"] == _SUCCESS_CONTENT
+        assert persisted["page_count"] == _SUCCESS_PAGE_COUNT
+        assert persisted["attempt_count"] == 1
+        assert persisted["processing_cycle_id"] == claimed.processing_cycle_id
+        assert persisted["worker_id"] == claimed.worker_id
+        assert persisted["fencing_token"] == claimed.fencing_token
+        assert await context.gridfs.read(fixture["file_id"]) == fixture["pdf_bytes"]
+    finally:
+        repository.allow_periodic_renewal.set()
+        if "release_http_response" in locals():
+            release_http_response.set()
+        repository.allow_transition_response.set()
+        if processing_task is not None:
+            await _wait_for_tasks([processing_task])
+        if client is not None:
+            await client.aclose()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_confirmed_retry_survives_concurrent_rejected_heartbeat(
+    worker_integration_context,
+    monkeypatch,
+):
+    context = worker_integration_context
+    clock = _freeze_worker_clock(monkeypatch, _current_bson_utc())
+    fixture = await _create_pending_pdf(context, "u462-heartbeat-retry")
+    repository = _ConcurrentHeartbeatTransitionRepository(
+        ProcessingRepository(context.db),
+        transition_operation="schedule_transient_retry",
+    )
+    processing_task = client = None
+    try:
+        (
+            claimed,
+            client,
+            processing_task,
+            request_started,
+            release_http_response,
+            requests,
+        ) = await _run_gated_transition(
+            context,
+            monkeypatch,
+            repository,
+            fixture,
+            response_status=503,
+            response_json={"detail": "controlled retry response"},
+        )
+        await asyncio.wait_for(
+            request_started.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        await asyncio.wait_for(
+            repository.periodic_renewal_started.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        release_http_response.set()
+        await asyncio.wait_for(
+            repository.transition_persisted.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        assert repository.transition_results == [True]
+        repository.allow_periodic_renewal.set()
+        await asyncio.wait_for(
+            repository.periodic_renewal_finished.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        assert repository.periodic_renewal_result is False
+        repository.allow_transition_response.set()
+        result = await asyncio.wait_for(
+            processing_task,
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+
+        persisted = await context.collection.find_one(
+            {"_id": fixture["document_id"]}
+        )
+        assert result is ProcessingResult.RETRY_SCHEDULED
+        assert repository.transition_attempts == 1
+        assert repository.transition_cancelled.is_set() is False
+        assert repository.compensating_writes == 0
+        assert len(requests) == 1
+        assert persisted["status"] == "pending"
+        assert persisted["attempt_count"] == 1
+        assert persisted["last_error"] == "ms2_http_503"
+        assert _bson_utc(persisted["next_retry_at"]) >= clock.now
+        assert persisted["processing_cycle_id"] == claimed.processing_cycle_id
+        for field in ("worker_id", "fencing_token", "lease_until", "heartbeat_at"):
+            assert persisted.get(field) is None
+        assert await context.gridfs.read(fixture["file_id"]) == fixture["pdf_bytes"]
+    finally:
+        repository.allow_periodic_renewal.set()
+        if "release_http_response" in locals():
+            release_http_response.set()
+        repository.allow_transition_response.set()
+        if processing_task is not None:
+            await _wait_for_tasks([processing_task])
+        if client is not None:
+            await client.aclose()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ambiguous_transition_with_rejected_heartbeat_is_not_compensated(
+    worker_integration_context,
+    monkeypatch,
+    caplog,
+):
+    context = worker_integration_context
+    _freeze_worker_clock(monkeypatch, _current_bson_utc())
+    fixture = await _create_pending_pdf(context, "u462-heartbeat-ambiguous")
+    repository = _ConcurrentHeartbeatTransitionRepository(
+        ProcessingRepository(context.db),
+        transition_operation="complete_processing",
+        lose_acknowledgement=True,
+    )
+    processing_task = client = None
+    try:
+        (
+            claimed,
+            client,
+            processing_task,
+            request_started,
+            release_http_response,
+            requests,
+        ) = await _run_gated_transition(
+            context,
+            monkeypatch,
+            repository,
+            fixture,
+            response_status=200,
+            response_json={
+                "content": _SUCCESS_CONTENT,
+                "page_count": _SUCCESS_PAGE_COUNT,
+            },
+        )
+        await asyncio.wait_for(
+            request_started.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        await asyncio.wait_for(
+            repository.periodic_renewal_started.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        release_http_response.set()
+        await asyncio.wait_for(
+            repository.transition_persisted.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        repository.allow_periodic_renewal.set()
+        await asyncio.wait_for(
+            repository.periodic_renewal_finished.wait(),
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+        assert repository.periodic_renewal_result is False
+        repository.allow_transition_response.set()
+        result = await asyncio.wait_for(
+            processing_task,
+            timeout=_FIXTURE_TIMEOUT_SECONDS,
+        )
+
+        persisted = await context.collection.find_one(
+            {"_id": fixture["document_id"]}
+        )
+        assert result is ProcessingResult.RESULT_NOT_CONFIRMED
+        assert repository.transition_attempts == 1
+        assert repository.transition_results == [True]
+        assert repository.observation_reads == 1
+        assert repository.compensating_writes == 0
+        assert repository.transition_cancelled.is_set() is False
+        assert len(requests) == 1
+        assert persisted["status"] == "completed"
+        assert persisted["content"] == _SUCCESS_CONTENT
+        assert persisted["page_count"] == _SUCCESS_PAGE_COUNT
+        assert persisted["worker_id"] == claimed.worker_id
+        assert persisted["fencing_token"] == claimed.fencing_token
+        assert await context.gridfs.read(fixture["file_id"]) == fixture["pdf_bytes"]
+        _assert_ambiguous_transition_diagnostic(
+            caplog,
+            resolution="OBSERVED_UNCONFIRMED",
+            operation="complete_processing",
+            document_id=fixture["document_id"],
+        )
+    finally:
+        repository.allow_periodic_renewal.set()
+        if "release_http_response" in locals():
+            release_http_response.set()
+        repository.allow_transition_response.set()
+        if processing_task is not None:
+            await _wait_for_tasks([processing_task])
+        if client is not None:
+            await client.aclose()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_motor_csot_deadline_expires_and_later_scope_is_independent(
+    worker_integration_context,
+):
+    import importlib.metadata
+
+    context = worker_integration_context
+    assert importlib.metadata.version("motor") == "3.7.1"
+    assert importlib.metadata.version("pymongo") == "4.17.0"
+    fixture = await _create_pending_pdf(context, "u462-csot-probe")
+    client = context.manager.client
+    original_options = client.options
+    assert original_options.timeout is None
+
+    delayed_read = context.collection.aggregate(
+        [
+            {"$match": {"_id": fixture["document_id"]}},
+            {
+                "$project": {
+                    "controlled_delay": {
+                        "$function": {
+                            "body": "function() { sleep(500); return 1; }",
+                            "args": [],
+                            "lang": "js",
+                        }
+                    }
+                }
+            },
+        ]
+    )
+    with pymongo_timeout(0.05):
+        with pytest.raises(PyMongoError) as raised:
+            await delayed_read.to_list(length=1)
+
+    assert raised.value.timeout is True
+    assert client.options is original_options
+    assert client.options.timeout is None
+
+    with pymongo_timeout(2.0):
+        persisted = await context.collection.find_one(
+            {"_id": fixture["document_id"]}
+        )
+    assert persisted is not None
+    assert persisted["_id"] == fixture["document_id"]
+    assert client.options is original_options
+    assert client.options.timeout is None
 
 
 @pytest.mark.integration

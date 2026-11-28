@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 from bson import ObjectId
+from pymongo.errors import PyMongoError
 
 from src.core.exceptions import DatabaseUnavailableError
 from src.models.document import DocumentModel, DocumentStatus
@@ -144,6 +145,7 @@ async def test_initial_ownership_loss_does_not_start_operation():
     repository = _repository()
     repository.renew_processing_lease.return_value = False
     operation = AsyncMock()
+    operation._transition_coordinator = None
 
     with pytest.raises(ProcessingLeaseLostError):
         await _run(document, repository, operation)
@@ -161,6 +163,7 @@ async def test_initial_database_unavailable_propagates_without_starting_operatio
     error = DatabaseUnavailableError()
     repository.renew_processing_lease.side_effect = error
     operation = AsyncMock()
+    operation._transition_coordinator = None
 
     with pytest.raises(DatabaseUnavailableError) as raised:
         await _run(document, repository, operation)
@@ -365,6 +368,157 @@ async def test_heartbeat_and_operation_completion_race_preserves_completed_resul
 
 
 @pytest.mark.asyncio
+async def test_unexpected_heartbeat_error_precedes_transition_completion(monkeypatch):
+    from src.worker import heartbeat
+
+    document = _document()
+    coordinator = heartbeat._TransitionCoordinator()
+    allow_transition_start = asyncio.Event()
+    transition_started = asyncio.Event()
+    write_started = asyncio.Event()
+    allow_write_to_finish = asyncio.Event()
+    renewal_started = asyncio.Event()
+    allow_renewal_to_fail = asyncio.Event()
+    renewal_error_registered = asyncio.Event()
+    expected_result = object()
+    heartbeat_error = RuntimeError("unexpected heartbeat failure")
+    renewals = 0
+    real_wait = asyncio.wait
+
+    async def renew(*_args):
+        nonlocal renewals
+        renewals += 1
+        if renewals == 1:
+            return True
+        renewal_started.set()
+        await allow_renewal_to_fail.wait()
+        raise heartbeat_error
+
+    async def operation():
+        await allow_transition_start.wait()
+        assert coordinator.begin_transition()
+        transition_started.set()
+        try:
+            write_started.set()
+            await allow_write_to_finish.wait()
+            return expected_result
+        finally:
+            await coordinator.finish_transition()
+
+    operation._transition_coordinator = coordinator
+    original_finish_renewal = coordinator.finish_renewal
+
+    def record_renewal_error(outcome):
+        original_finish_renewal(outcome)
+        if outcome is heartbeat_error:
+            renewal_error_registered.set()
+
+    monkeypatch.setattr(coordinator, "finish_renewal", record_renewal_error)
+
+    async def wait_for_both_tasks(tasks, *, return_when):
+        done, pending = await real_wait(tasks, return_when=return_when)
+        if pending:
+            remaining_done, pending = await real_wait(
+                pending,
+                return_when=asyncio.ALL_COMPLETED,
+            )
+            done.update(remaining_done)
+        return done, pending
+
+    monkeypatch.setattr(heartbeat.asyncio, "wait", wait_for_both_tasks)
+    repository = _repository(AsyncMock(side_effect=renew))
+    task = asyncio.create_task(_run(document, repository, operation))
+    try:
+        await asyncio.wait_for(renewal_started.wait(), timeout=1.0)
+        allow_transition_start.set()
+        await asyncio.wait_for(transition_started.wait(), timeout=1.0)
+        await asyncio.wait_for(write_started.wait(), timeout=1.0)
+        allow_renewal_to_fail.set()
+        await asyncio.wait_for(renewal_error_registered.wait(), timeout=1.0)
+        assert coordinator.snapshot().renewal_error is heartbeat_error
+        allow_write_to_finish.set()
+        with pytest.raises(RuntimeError) as raised:
+            await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        allow_transition_start.set()
+        allow_renewal_to_fail.set()
+        allow_write_to_finish.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert raised.value is heartbeat_error
+    assert repository.renew_processing_lease.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_completed_operation_precedes_later_heartbeat_error(monkeypatch):
+    from src.worker import heartbeat
+
+    document = _document()
+    operation_started = asyncio.Event()
+    allow_operation_to_finish = asyncio.Event()
+    operation_task_finished = asyncio.Event()
+    renewal_started = asyncio.Event()
+    allow_renewal_to_fail = asyncio.Event()
+    heartbeat_error_raised = asyncio.Event()
+    expected_result = object()
+    heartbeat_error = RuntimeError("late heartbeat failure")
+    renewals = 0
+    real_wait = asyncio.wait
+
+    async def renew(*_args):
+        nonlocal renewals
+        renewals += 1
+        if renewals == 1:
+            return True
+        renewal_started.set()
+        await allow_renewal_to_fail.wait()
+        heartbeat_error_raised.set()
+        raise heartbeat_error
+
+    async def operation():
+        operation_started.set()
+        await allow_operation_to_finish.wait()
+        return expected_result
+
+    async def hold_supervisor_after_operation(tasks, *, return_when):
+        done, pending = await real_wait(tasks, return_when=return_when)
+        if pending:
+            operation_task_finished.set()
+            remaining_done, pending = await real_wait(
+                pending,
+                return_when=asyncio.ALL_COMPLETED,
+            )
+            done.update(remaining_done)
+        return done, pending
+
+    monkeypatch.setattr(
+        heartbeat.asyncio,
+        "wait",
+        hold_supervisor_after_operation,
+    )
+    repository = _repository(AsyncMock(side_effect=renew))
+    task = asyncio.create_task(_run(document, repository, operation))
+    try:
+        await asyncio.wait_for(renewal_started.wait(), timeout=1.0)
+        await asyncio.wait_for(operation_started.wait(), timeout=1.0)
+        allow_operation_to_finish.set()
+        await asyncio.wait_for(operation_task_finished.wait(), timeout=1.0)
+        allow_renewal_to_fail.set()
+        await asyncio.wait_for(heartbeat_error_raised.wait(), timeout=1.0)
+        assert await asyncio.wait_for(task, timeout=1.0) is expected_result
+    finally:
+        allow_operation_to_finish.set()
+        allow_renewal_to_fail.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert repository.renew_processing_lease.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_renewals_do_not_overlap():
     document = _document()
     periodic_started = asyncio.Event()
@@ -399,6 +553,37 @@ async def test_renewals_do_not_overlap():
         allow_periodic_finish.set()
 
     assert maximum_active_renewals == 1
+
+
+@pytest.mark.asyncio
+async def test_periodic_csot_renewal_timeout_is_fatal_outside_transition():
+    class _CSOTTimeoutError(PyMongoError):
+        @property
+        def timeout(self):
+            return True
+
+    document = _document()
+    operation_cancelled = asyncio.Event()
+    error = _CSOTTimeoutError("lease renewal CSOT expired")
+    repository = _repository()
+    repository.renew_processing_lease.side_effect = [True, error]
+
+    async def operation():
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            operation_cancelled.set()
+            raise
+
+    with pytest.raises(_CSOTTimeoutError) as raised:
+        await asyncio.wait_for(
+            _run(document, repository, operation),
+            timeout=1.0,
+        )
+
+    assert raised.value is error
+    assert operation_cancelled.is_set()
+    assert repository.renew_processing_lease.await_count == 2
 
 
 @pytest.mark.parametrize(
@@ -474,6 +659,7 @@ async def test_accepts_finite_positive_interval_strictly_below_lease():
     document = _document()
     repository = _repository()
     operation = AsyncMock(return_value="ok")
+    operation._transition_coordinator = None
     interval = math.nextafter(LEASE_SECONDS, 0.0)
 
     assert await _run(document, repository, operation, interval=interval) == "ok"

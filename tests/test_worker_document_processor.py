@@ -15,6 +15,7 @@ from pymongo.errors import (
     ConnectionFailure,
     NetworkTimeout,
     OperationFailure,
+    PyMongoError,
     ServerSelectionTimeoutError,
     WTimeoutError,
     WriteConcernError,
@@ -196,6 +197,99 @@ def _run_inline(monkeypatch, processor_module):
         "read_claimed_pdf",
         AsyncMock(return_value=b"%PDF-test"),
     )
+
+
+def _run_with_fast_heartbeat(
+    monkeypatch,
+    processor_module,
+    *,
+    operation_gate=None,
+    transition_waiting=None,
+):
+    from src.worker.heartbeat import run_with_heartbeat
+
+    async def fast_heartbeat(
+        document,
+        *,
+        processing_repository,
+        operation,
+    ):
+        coordinator = getattr(operation, "_transition_coordinator", None)
+        if transition_waiting is not None and coordinator is not None:
+            original_finish_transition = coordinator.finish_transition
+
+            async def observed_finish_transition():
+                transition_waiting.set()
+                return await original_finish_transition()
+
+            coordinator.finish_transition = observed_finish_transition
+
+        if operation_gate is not None:
+            original_operation = operation
+
+            async def gated_operation():
+                await operation_gate.wait()
+                return await original_operation()
+
+            if coordinator is not None:
+                gated_operation._transition_coordinator = coordinator
+            operation = gated_operation
+
+        return await run_with_heartbeat(
+            document,
+            processing_repository=processing_repository,
+            operation=operation,
+            heartbeat_interval_seconds=0.001,
+        )
+
+    monkeypatch.setattr(
+        processor_module,
+        "run_with_heartbeat",
+        fast_heartbeat,
+    )
+    monkeypatch.setattr(
+        processor_module,
+        "read_claimed_pdf",
+        AsyncMock(return_value=b"%PDF-test"),
+    )
+
+
+def _listen_for_heartbeat_diagnostic():
+    diagnostic_recorded = asyncio.Event()
+
+    class _DiagnosticHandler(logging.Handler):
+        def emit(self, record):
+            if "heartbeat" in record.getMessage().lower():
+                diagnostic_recorded.set()
+
+    root_logger = logging.getLogger()
+    handler = _DiagnosticHandler(level=logging.WARNING)
+    root_logger.addHandler(handler)
+    return diagnostic_recorded, root_logger, handler
+
+
+async def _wait_for_diagnostic_before_cancellation(
+    diagnostic_recorded,
+    write_cancelled,
+):
+    diagnostic_waiter = asyncio.create_task(diagnostic_recorded.wait())
+    cancellation_waiter = asyncio.create_task(write_cancelled.wait())
+    waiters = (diagnostic_waiter, cancellation_waiter)
+    try:
+        done, _ = await asyncio.wait(
+            waiters,
+            timeout=1.0,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        assert done, "heartbeat neither logged its diagnostic nor resolved the write"
+        assert diagnostic_waiter in done, (
+            "write was cancelled before the deferred heartbeat diagnostic"
+        )
+    finally:
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.cancel()
+        await asyncio.gather(*waiters, return_exceptions=True)
 
 
 def _freeze_retry_clock(monkeypatch, processor_module, now):
@@ -1305,11 +1399,14 @@ async def test_confirmed_permanent_failure_wins_concurrent_heartbeat_completion(
     monkeypatch,
 ):
     processor = _load_processor()
-    from src.worker.heartbeat import run_with_heartbeat
-
+    allow_operation_to_start = asyncio.Event()
     periodic_renewal_started = asyncio.Event()
     release_periodic_renewal = asyncio.Event()
+    renewal_finished = asyncio.Event()
+    fail_processing_started = asyncio.Event()
+    allow_failure_to_finish = asyncio.Event()
     failure_persisted = asyncio.Event()
+    write_cancelled = asyncio.Event()
     document = _document()
     repository, gridfs, ms2 = _dependencies()
     repository.record_ms2_attempt.return_value = 1
@@ -1320,51 +1417,59 @@ async def test_confirmed_permanent_failure_wins_concurrent_heartbeat_completion(
             return True
         periodic_renewal_started.set()
         await release_periodic_renewal.wait()
+        renewal_finished.set()
         return False
 
     async def fail_processing(*_args):
-        await periodic_renewal_started.wait()
+        fail_processing_started.set()
+        try:
+            await allow_failure_to_finish.wait()
+        except asyncio.CancelledError:
+            write_cancelled.set()
+            raise
         failure_persisted.set()
-        release_periodic_renewal.set()
         return True
 
     repository.renew_processing_lease.side_effect = renew
     repository.fail_processing.side_effect = fail_processing
-
-    async def fast_heartbeat(
-        snapshot,
-        *,
-        processing_repository,
-        operation,
-    ):
-        return await run_with_heartbeat(
-            snapshot,
-            processing_repository=processing_repository,
-            operation=operation,
-            heartbeat_interval_seconds=0.001,
-        )
-
-    monkeypatch.setattr(processor, "run_with_heartbeat", fast_heartbeat)
-    monkeypatch.setattr(
+    _run_with_fast_heartbeat(
+        monkeypatch,
         processor,
-        "read_claimed_pdf",
-        AsyncMock(return_value=b"%PDF-test"),
+        operation_gate=allow_operation_to_start,
     )
 
-    outcome = await asyncio.wait_for(
+    task = asyncio.create_task(
         _process(
             processor,
             document,
             processing_repository=repository,
             gridfs_repository=gridfs,
             ms2_client=ms2,
-        ),
-        timeout=1.0,
+        )
     )
+    try:
+        await asyncio.wait_for(periodic_renewal_started.wait(), timeout=1.0)
+        allow_operation_to_start.set()
+        await asyncio.wait_for(fail_processing_started.wait(), timeout=1.0)
+        assert not release_periodic_renewal.is_set()
+        release_periodic_renewal.set()
+        allow_failure_to_finish.set()
+        await asyncio.wait_for(renewal_finished.wait(), timeout=1.0)
+        await asyncio.wait_for(failure_persisted.wait(), timeout=1.0)
+        outcome = await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        allow_operation_to_start.set()
+        release_periodic_renewal.set()
+        allow_failure_to_finish.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     assert outcome is processor.ProcessingResult.FAILED_PERMANENT
     assert failure_persisted.is_set()
     assert periodic_renewal_started.is_set()
+    assert renewal_finished.is_set()
+    assert not write_cancelled.is_set()
     repository.fail_processing.assert_awaited_once()
     repository.complete_processing.assert_not_awaited()
 
@@ -2576,3 +2681,972 @@ async def test_external_cancellation_during_http_propagates_and_skips_persistenc
     assert http_cancelled.is_set()
     repository.record_ms2_attempt.assert_awaited_once()
     repository.complete_processing.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("transition", "expected"),
+    [
+        ("complete", "COMPLETED"),
+        ("fail", "FAILED_PERMANENT"),
+        ("retry", "RETRY_SCHEDULED"),
+        ("breaker", "CIRCUIT_BREAKER_RELEASED"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_inflight_rejected_renewal_does_not_cancel_transition_ack(
+    monkeypatch,
+    transition,
+    expected,
+):
+    processor = _load_processor()
+    now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    if transition == "retry":
+        _freeze_retry_clock(monkeypatch, processor, now)
+        document = _document(
+            attempt_count=1,
+            processing_cycle_started_at=now - timedelta(minutes=1),
+        )
+    else:
+        document = _document(attempt_count=1)
+    repository, gridfs, ms2 = _dependencies()
+    breaker = CircuitBreaker()
+    allow_operation_to_start = asyncio.Event()
+    renewal_started = asyncio.Event()
+    allow_renewal_to_finish = asyncio.Event()
+    write_started = asyncio.Event()
+    allow_write_to_finish = asyncio.Event()
+    write_cancelled = asyncio.Event()
+    renewals = 0
+
+    transition_methods = {
+        "complete": "complete_processing",
+        "fail": "fail_processing",
+        "retry": "schedule_transient_retry",
+        "breaker": "release_for_circuit_open",
+    }
+    transition_method = getattr(repository, transition_methods[transition])
+
+    async def delayed_ack(*_args, **_kwargs):
+        write_started.set()
+        try:
+            await allow_write_to_finish.wait()
+        except asyncio.CancelledError:
+            write_cancelled.set()
+            raise
+        return True
+
+    transition_method.side_effect = delayed_ack
+    if transition == "fail":
+        ms2.extract.side_effect = MS2HTTPError(422, "permanent_input", None)
+    elif transition == "retry":
+        repository.record_ms2_attempt.return_value = 2
+        ms2.extract.side_effect = MS2HTTPError(503, "transient", None)
+    elif transition == "breaker":
+        breaker = _open_breaker(_FakeMonotonicClock())
+
+    async def renew(*_args):
+        nonlocal renewals
+        renewals += 1
+        if renewals == 1:
+            return True
+        renewal_started.set()
+        await allow_renewal_to_finish.wait()
+        return False
+
+    repository.renew_processing_lease.side_effect = renew
+    _run_with_fast_heartbeat(
+        monkeypatch,
+        processor,
+        operation_gate=allow_operation_to_start,
+    )
+    task = asyncio.create_task(
+        _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+            circuit_breaker=breaker,
+        )
+    )
+    try:
+        await asyncio.wait_for(renewal_started.wait(), timeout=1.0)
+        allow_operation_to_start.set()
+        await asyncio.wait_for(write_started.wait(), timeout=1.0)
+        allow_renewal_to_finish.set()
+        allow_write_to_finish.set()
+        outcome = await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        allow_operation_to_start.set()
+        allow_renewal_to_finish.set()
+        allow_write_to_finish.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert outcome is getattr(processor.ProcessingResult, expected)
+    assert not write_cancelled.is_set()
+    assert renewals == 2
+    transition_method.assert_awaited_once()
+    repository.fail_exhausted_processing.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("transition", "failure", "renewal_outcome"),
+    [
+        ("retry", "rejected", "false"),
+        ("retry", "expired", "false"),
+        ("breaker", "rejected", "false"),
+        ("breaker", "expired", "false"),
+        ("retry", "rejected", "connectivity_error"),
+        ("retry", "expired", "connectivity_error"),
+        ("breaker", "rejected", "connectivity_error"),
+        ("breaker", "expired", "connectivity_error"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_pending_renewal_rejection_blocks_transition_fallback(
+    monkeypatch,
+    transition,
+    failure,
+    renewal_outcome,
+):
+    from src.repository.processing_repository import RetryTimestampExpiredError
+
+    processor = _load_processor()
+    now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    _freeze_retry_clock(monkeypatch, processor, now)
+    document = _document(
+        attempt_count=1,
+        processing_cycle_started_at=now - timedelta(minutes=1),
+    )
+    repository, gridfs, ms2 = _dependencies()
+    allow_operation_to_start = asyncio.Event()
+    transition_started = asyncio.Event()
+    allow_transition_to_resolve = asyncio.Event()
+    renewal_started = asyncio.Event()
+    allow_renewal_to_finish = asyncio.Event()
+    renewals = 0
+
+    if transition == "retry":
+        ms2.extract.side_effect = MS2HTTPError(503, "transient", None)
+        repository.record_ms2_attempt.return_value = 2
+        transition_method = repository.schedule_transient_retry
+    else:
+        breaker = _open_breaker(_FakeMonotonicClock())
+        transition_method = repository.release_for_circuit_open
+
+    async def rejected_or_expired(*_args, **_kwargs):
+        transition_started.set()
+        await allow_transition_to_resolve.wait()
+        if failure == "expired":
+            raise RetryTimestampExpiredError("stale test schedule")
+        return False
+
+    transition_method.side_effect = rejected_or_expired
+
+    async def renew(*_args):
+        nonlocal renewals
+        renewals += 1
+        if renewals == 1:
+            return True
+        renewal_started.set()
+        await allow_renewal_to_finish.wait()
+        if renewal_outcome == "connectivity_error":
+            raise DatabaseUnavailableError("deferred renewal connectivity error")
+        return False
+
+    repository.renew_processing_lease.side_effect = renew
+    _run_with_fast_heartbeat(
+        monkeypatch,
+        processor,
+        operation_gate=allow_operation_to_start,
+    )
+    task = asyncio.create_task(
+        _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+            circuit_breaker=(
+                breaker if transition == "breaker" else CircuitBreaker()
+            ),
+        )
+    )
+    try:
+        await asyncio.wait_for(renewal_started.wait(), timeout=1.0)
+        allow_operation_to_start.set()
+        await asyncio.wait_for(transition_started.wait(), timeout=1.0)
+        allow_renewal_to_finish.set()
+        allow_transition_to_resolve.set()
+        outcome = await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        allow_operation_to_start.set()
+        allow_renewal_to_finish.set()
+        allow_transition_to_resolve.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert outcome is processor.ProcessingResult.RESULT_NOT_CONFIRMED
+    transition_method.assert_awaited_once()
+    repository.fail_exhausted_processing.assert_not_awaited()
+    for method_name in (
+        "complete_processing",
+        "fail_processing",
+        "schedule_transient_retry",
+        "release_for_circuit_open",
+    ):
+        method = getattr(repository, method_name)
+        if method is not transition_method:
+            method.assert_not_awaited()
+    assert renewals == 2
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_transition_and_rejected_renewal_remain_unconfirmed_once(
+    monkeypatch,
+):
+    processor = _load_processor()
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    allow_operation_to_start = asyncio.Event()
+    renewal_started = asyncio.Event()
+    allow_renewal_to_finish = asyncio.Event()
+    write_started = asyncio.Event()
+    allow_ambiguous_write_to_finish = asyncio.Event()
+    renewals = 0
+    write_error = _ambiguous_database_error()
+
+    async def ambiguous_write(*_args):
+        write_started.set()
+        await allow_ambiguous_write_to_finish.wait()
+        raise write_error
+
+    repository.complete_processing.side_effect = ambiguous_write
+    repository.observe_transition_state.return_value = None
+
+    async def renew(*_args):
+        nonlocal renewals
+        renewals += 1
+        if renewals == 1:
+            return True
+        renewal_started.set()
+        await allow_renewal_to_finish.wait()
+        return False
+
+    repository.renew_processing_lease.side_effect = renew
+    _run_with_fast_heartbeat(
+        monkeypatch,
+        processor,
+        operation_gate=allow_operation_to_start,
+    )
+    task = asyncio.create_task(
+        _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    )
+    try:
+        await asyncio.wait_for(renewal_started.wait(), timeout=1.0)
+        allow_operation_to_start.set()
+        await asyncio.wait_for(write_started.wait(), timeout=1.0)
+        allow_renewal_to_finish.set()
+        allow_ambiguous_write_to_finish.set()
+        outcome = await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        allow_operation_to_start.set()
+        allow_renewal_to_finish.set()
+        allow_ambiguous_write_to_finish.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert outcome is processor.ProcessingResult.RESULT_NOT_CONFIRMED
+    repository.complete_processing.assert_awaited_once()
+    repository.observe_transition_state.assert_awaited_once()
+    repository.fail_processing.assert_not_awaited()
+    repository.fail_exhausted_processing.assert_not_awaited()
+    repository.schedule_transient_retry.assert_not_awaited()
+    repository.release_for_circuit_open.assert_not_awaited()
+    assert renewals == 2
+
+
+@pytest.mark.asyncio
+async def test_connectivity_error_during_transition_is_deferred_for_ack(
+    monkeypatch,
+    caplog,
+):
+    processor = _load_processor()
+    _run_with_fast_heartbeat(monkeypatch, processor)
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    ms2_started = asyncio.Event()
+    allow_ms2_to_finish = asyncio.Event()
+    renewal_started = asyncio.Event()
+    allow_renewal_to_fail = asyncio.Event()
+    write_started = asyncio.Event()
+    allow_write_to_finish = asyncio.Event()
+    write_cancelled = asyncio.Event()
+    heartbeat_error = DatabaseUnavailableError("secret connection detail")
+    diagnostic_recorded, root_logger, diagnostic_handler = (
+        _listen_for_heartbeat_diagnostic()
+    )
+    renewals = 0
+
+    async def delayed_extract(*_args):
+        ms2_started.set()
+        await allow_ms2_to_finish.wait()
+        return SimpleNamespace(content="extracted text", page_count=2)
+
+    ms2.extract.side_effect = delayed_extract
+
+    async def delayed_ack(*_args):
+        write_started.set()
+        try:
+            await allow_write_to_finish.wait()
+        except asyncio.CancelledError:
+            write_cancelled.set()
+            raise
+        return True
+
+    repository.complete_processing.side_effect = delayed_ack
+
+    async def renew(*_args):
+        nonlocal renewals
+        renewals += 1
+        if renewals == 1:
+            return True
+        renewal_started.set()
+        await allow_renewal_to_fail.wait()
+        raise heartbeat_error
+
+    repository.renew_processing_lease.side_effect = renew
+    task = asyncio.create_task(
+        _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger=processor.__name__):
+            await asyncio.wait_for(ms2_started.wait(), timeout=1.0)
+            await asyncio.wait_for(renewal_started.wait(), timeout=1.0)
+            allow_ms2_to_finish.set()
+            await asyncio.wait_for(write_started.wait(), timeout=1.0)
+            allow_renewal_to_fail.set()
+            # The supervisor's sanitized diagnostic is the synchronization
+            # point: it proves the renewal error was registered before release.
+            await _wait_for_diagnostic_before_cancellation(
+                diagnostic_recorded,
+                write_cancelled,
+            )
+            allow_write_to_finish.set()
+            outcome = await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        allow_ms2_to_finish.set()
+        allow_renewal_to_fail.set()
+        allow_write_to_finish.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        root_logger.removeHandler(diagnostic_handler)
+
+    assert outcome is processor.ProcessingResult.COMPLETED
+    assert not write_cancelled.is_set()
+    assert renewals == 2
+    assert "secret connection detail" not in caplog.text
+    assert any("heartbeat" in record.getMessage().lower() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_csot_renewal_timeout_during_transition_is_deferred_for_ack(
+    monkeypatch,
+    caplog,
+):
+    class _CSOTTimeoutError(PyMongoError):
+        @property
+        def timeout(self):
+            return True
+
+    processor = _load_processor()
+    _run_with_fast_heartbeat(monkeypatch, processor)
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    ms2_started = asyncio.Event()
+    allow_ms2_to_finish = asyncio.Event()
+    renewal_started = asyncio.Event()
+    allow_renewal_to_fail = asyncio.Event()
+    write_started = asyncio.Event()
+    allow_write_to_finish = asyncio.Event()
+    write_cancelled = asyncio.Event()
+    timeout_error = _CSOTTimeoutError("secret CSOT diagnostic detail")
+    diagnostic_recorded, root_logger, diagnostic_handler = (
+        _listen_for_heartbeat_diagnostic()
+    )
+    renewals = 0
+
+    async def delayed_extract(*_args):
+        ms2_started.set()
+        await allow_ms2_to_finish.wait()
+        return SimpleNamespace(content="extracted text", page_count=2)
+
+    ms2.extract.side_effect = delayed_extract
+
+    async def delayed_ack(*_args):
+        write_started.set()
+        try:
+            await allow_write_to_finish.wait()
+        except asyncio.CancelledError:
+            write_cancelled.set()
+            raise
+        return True
+
+    repository.complete_processing.side_effect = delayed_ack
+
+    async def renew(*_args):
+        nonlocal renewals
+        renewals += 1
+        if renewals == 1:
+            return True
+        renewal_started.set()
+        await allow_renewal_to_fail.wait()
+        raise timeout_error
+
+    repository.renew_processing_lease.side_effect = renew
+    task = asyncio.create_task(
+        _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    )
+    try:
+        await asyncio.wait_for(ms2_started.wait(), timeout=1.0)
+        await asyncio.wait_for(renewal_started.wait(), timeout=1.0)
+        allow_ms2_to_finish.set()
+        await asyncio.wait_for(write_started.wait(), timeout=1.0)
+        allow_renewal_to_fail.set()
+        with caplog.at_level(logging.WARNING, logger=processor.__name__):
+            await _wait_for_diagnostic_before_cancellation(
+                diagnostic_recorded,
+                write_cancelled,
+            )
+            allow_write_to_finish.set()
+            outcome = await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        allow_ms2_to_finish.set()
+        allow_renewal_to_fail.set()
+        allow_write_to_finish.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        root_logger.removeHandler(diagnostic_handler)
+
+    assert outcome is processor.ProcessingResult.COMPLETED
+    assert not write_cancelled.is_set()
+    assert renewals == 2
+    assert "secret CSOT diagnostic detail" not in caplog.text
+    repository.complete_processing.assert_awaited_once()
+    repository.observe_transition_state.assert_not_awaited()
+    repository.fail_processing.assert_not_awaited()
+    repository.fail_exhausted_processing.assert_not_awaited()
+    repository.schedule_transient_retry.assert_not_awaited()
+    repository.release_for_circuit_open.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_deferred_heartbeat_error_does_not_replace_write_exception(
+    monkeypatch,
+    caplog,
+):
+    processor = _load_processor()
+    _run_with_fast_heartbeat(monkeypatch, processor)
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    ms2_started = asyncio.Event()
+    allow_ms2_to_finish = asyncio.Event()
+    renewal_started = asyncio.Event()
+    allow_renewal_to_fail = asyncio.Event()
+    write_started = asyncio.Event()
+    allow_write_to_fail = asyncio.Event()
+    write_cancelled = asyncio.Event()
+    write_error = ValueError("primary transition failure")
+    heartbeat_error = DatabaseUnavailableError("secondary heartbeat failure")
+    diagnostic_recorded, root_logger, diagnostic_handler = (
+        _listen_for_heartbeat_diagnostic()
+    )
+    renewals = 0
+
+    async def delayed_extract(*_args):
+        ms2_started.set()
+        await allow_ms2_to_finish.wait()
+        return SimpleNamespace(content="extracted text", page_count=2)
+
+    ms2.extract.side_effect = delayed_extract
+
+    async def failed_write(*_args):
+        write_started.set()
+        try:
+            await allow_write_to_fail.wait()
+        except asyncio.CancelledError:
+            write_cancelled.set()
+            raise
+        raise write_error
+
+    repository.complete_processing.side_effect = failed_write
+
+    async def renew(*_args):
+        nonlocal renewals
+        renewals += 1
+        if renewals == 1:
+            return True
+        renewal_started.set()
+        await allow_renewal_to_fail.wait()
+        raise heartbeat_error
+
+    repository.renew_processing_lease.side_effect = renew
+    task = asyncio.create_task(
+        _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger=processor.__name__):
+            await asyncio.wait_for(ms2_started.wait(), timeout=1.0)
+            await asyncio.wait_for(renewal_started.wait(), timeout=1.0)
+            allow_ms2_to_finish.set()
+            await asyncio.wait_for(write_started.wait(), timeout=1.0)
+            allow_renewal_to_fail.set()
+            await _wait_for_diagnostic_before_cancellation(
+                diagnostic_recorded,
+                write_cancelled,
+            )
+            allow_write_to_fail.set()
+            with pytest.raises(ValueError) as raised:
+                await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        allow_ms2_to_finish.set()
+        allow_renewal_to_fail.set()
+        allow_write_to_fail.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        root_logger.removeHandler(diagnostic_handler)
+
+    assert raised.value is write_error
+    assert not write_cancelled.is_set()
+    assert str(heartbeat_error) not in caplog.text
+    assert any("heartbeat" in record.getMessage().lower() for record in caplog.records)
+    repository.complete_processing.assert_awaited_once()
+    repository.observe_transition_state.assert_not_awaited()
+    repository.fail_processing.assert_not_awaited()
+    repository.fail_exhausted_processing.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "heartbeat_error",
+    [
+        RuntimeError("internal heartbeat defect"),
+        OperationFailure("unclassifiable Mongo command failure", 2),
+    ],
+    ids=["internal-error", "unclassified-pymongo-error"],
+)
+@pytest.mark.asyncio
+async def test_unexpected_heartbeat_error_during_transition_remains_fatal(
+    monkeypatch,
+    heartbeat_error,
+):
+    processor = _load_processor()
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    allow_operation_to_start = asyncio.Event()
+    renewal_started = asyncio.Event()
+    allow_renewal_to_fail = asyncio.Event()
+    write_started = asyncio.Event()
+    write_cancelled = asyncio.Event()
+    heartbeat_error_seen = asyncio.Event()
+    renewals = 0
+
+    async def blocked_write(*_args):
+        write_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            write_cancelled.set()
+            raise
+
+    repository.complete_processing.side_effect = blocked_write
+
+    async def renew(*_args):
+        nonlocal renewals
+        renewals += 1
+        if renewals == 1:
+            return True
+        renewal_started.set()
+        await allow_renewal_to_fail.wait()
+        heartbeat_error_seen.set()
+        raise heartbeat_error
+
+    repository.renew_processing_lease.side_effect = renew
+    _run_with_fast_heartbeat(
+        monkeypatch,
+        processor,
+        operation_gate=allow_operation_to_start,
+    )
+    task = asyncio.create_task(
+        _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    )
+    try:
+        await asyncio.wait_for(renewal_started.wait(), timeout=1.0)
+        allow_operation_to_start.set()
+        await asyncio.wait_for(write_started.wait(), timeout=1.0)
+        allow_renewal_to_fail.set()
+        await asyncio.wait_for(heartbeat_error_seen.wait(), timeout=1.0)
+        with pytest.raises(type(heartbeat_error)) as raised:
+            await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        allow_operation_to_start.set()
+        allow_renewal_to_fail.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert raised.value is heartbeat_error
+    assert write_cancelled.is_set()
+    repository.complete_processing.assert_awaited_once()
+    repository.observe_transition_state.assert_not_awaited()
+    repository.fail_exhausted_processing.assert_not_awaited()
+
+
+@pytest.mark.parametrize("phase", ["write", "observation", "renewal_wait"])
+@pytest.mark.asyncio
+async def test_external_cancellation_during_transition_cleans_local_tasks(
+    monkeypatch,
+    phase,
+):
+    processor = _load_processor()
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    allow_operation_to_start = asyncio.Event()
+    write_started = asyncio.Event()
+    write_returned = asyncio.Event()
+    observation_started = asyncio.Event()
+    renewal_started = asyncio.Event()
+    renewal_cancelled = asyncio.Event()
+    transition_cancelled = asyncio.Event()
+    transition_waiting_for_renewal = asyncio.Event()
+    renewals = 0
+
+    async def blocked_renewal(*_args):
+        nonlocal renewals
+        renewals += 1
+        if renewals == 1:
+            return True
+        renewal_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            renewal_cancelled.set()
+            raise
+
+    async def transition_write(*_args):
+        write_started.set()
+        if phase == "renewal_wait":
+            write_returned.set()
+            return True
+        try:
+            if phase == "observation":
+                raise _ambiguous_database_error()
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            transition_cancelled.set()
+            raise
+
+    async def blocked_observation(*_args, **_kwargs):
+        observation_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            transition_cancelled.set()
+            raise
+
+    repository.renew_processing_lease.side_effect = blocked_renewal
+    repository.complete_processing.side_effect = transition_write
+    repository.observe_transition_state.side_effect = blocked_observation
+    _run_with_fast_heartbeat(
+        monkeypatch,
+        processor,
+        operation_gate=allow_operation_to_start,
+        transition_waiting=transition_waiting_for_renewal,
+    )
+    preexisting_tasks = asyncio.all_tasks()
+    task = asyncio.create_task(
+        _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    )
+    try:
+        await asyncio.wait_for(renewal_started.wait(), timeout=1.0)
+        allow_operation_to_start.set()
+        target_event = {
+            "write": write_started,
+            "observation": observation_started,
+            "renewal_wait": transition_waiting_for_renewal,
+        }[phase]
+        await asyncio.wait_for(target_event.wait(), timeout=1.0)
+        if phase == "renewal_wait":
+            assert write_returned.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert renewal_cancelled.is_set()
+    if phase in {"write", "observation"}:
+        assert transition_cancelled.is_set()
+    repository.complete_processing.assert_awaited_once()
+    repository.fail_processing.assert_not_awaited()
+    repository.fail_exhausted_processing.assert_not_awaited()
+    repository.schedule_transient_retry.assert_not_awaited()
+    repository.release_for_circuit_open.assert_not_awaited()
+    assert renewals == 2
+    pending_local_tasks = {
+        pending
+        for pending in asyncio.all_tasks()
+        if pending is not asyncio.current_task()
+        and pending not in preexisting_tasks
+        and not pending.done()
+    }
+    assert not pending_local_tasks
+    if phase == "observation":
+        repository.observe_transition_state.assert_awaited_once()
+    else:
+        repository.observe_transition_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_transition_and_renewal_use_independent_csot_deadlines(monkeypatch):
+    from src.worker import heartbeat
+
+    processor = _load_processor()
+    _run_with_fast_heartbeat(monkeypatch, processor)
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    active_deadlines = []
+    entered_deadlines = []
+    renew_deadlines = []
+    write_deadlines = []
+    observation_deadlines = []
+    client_deadlines = []
+    real_asyncio_timeout = asyncio.timeout
+
+    class _TimeoutContext:
+        def __init__(self, seconds):
+            self.seconds = seconds
+
+        def __enter__(self):
+            entered_deadlines.append(self.seconds)
+            active_deadlines.append(self.seconds)
+            return self
+
+        def __exit__(self, *_args):
+            assert active_deadlines.pop() == self.seconds
+            return False
+
+    def tracked_csot_timeout(seconds):
+        return _TimeoutContext(seconds)
+
+    def tracked_client_timeout(seconds):
+        client_deadlines.append(seconds)
+        return real_asyncio_timeout(seconds)
+
+    monkeypatch.setattr(heartbeat, "pymongo_timeout", tracked_csot_timeout)
+    monkeypatch.setattr(processor, "pymongo_timeout", tracked_csot_timeout)
+    monkeypatch.setattr(asyncio, "timeout", tracked_client_timeout)
+
+    async def renew(*_args):
+        renew_deadlines.append(tuple(active_deadlines))
+        return True
+
+    async def ambiguous_write(*_args):
+        write_deadlines.append(tuple(active_deadlines))
+        raise NetworkTimeout("CSOT-like write timeout")
+
+    async def observe(*_args, **_kwargs):
+        observation_deadlines.append(tuple(active_deadlines))
+        return None
+
+    repository.renew_processing_lease.side_effect = renew
+    repository.complete_processing.side_effect = ambiguous_write
+    repository.observe_transition_state.side_effect = observe
+    outcome = await _process(
+        processor,
+        document,
+        processing_repository=repository,
+        gridfs_repository=gridfs,
+        ms2_client=ms2,
+    )
+
+    assert outcome is processor.ProcessingResult.RESULT_NOT_CONFIRMED
+    assert renew_deadlines and all(deadline == (5.0,) for deadline in renew_deadlines)
+    assert write_deadlines == [(5.0,)]
+    assert observation_deadlines == [(0.25,)]
+    assert entered_deadlines.count(5.0) == len(renew_deadlines) + 1
+    assert entered_deadlines.count(0.25) == 1
+    assert client_deadlines == [0.25]
+    repository.complete_processing.assert_awaited_once()
+    repository.observe_transition_state.assert_awaited_once()
+
+
+@pytest.mark.parametrize("timeout_flag", [True, False])
+@pytest.mark.asyncio
+async def test_pyMongo_error_timeout_flag_is_not_classified_broadly(
+    monkeypatch,
+    timeout_flag,
+):
+    class _FlaggedPyMongoError(PyMongoError):
+        @property
+        def timeout(self):
+            return timeout_flag
+
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document()
+    repository, gridfs, ms2 = _dependencies()
+    error = _FlaggedPyMongoError("controlled timeout flag")
+    repository.complete_processing.side_effect = error
+
+    if timeout_flag:
+        outcome = await _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+        assert outcome is processor.ProcessingResult.RESULT_NOT_CONFIRMED
+        repository.observe_transition_state.assert_awaited_once()
+    else:
+        with pytest.raises(_FlaggedPyMongoError) as raised:
+            await _process(
+                processor,
+                document,
+                processing_repository=repository,
+                gridfs_repository=gridfs,
+                ms2_client=ms2,
+            )
+        assert raised.value is error
+        repository.observe_transition_state.assert_not_awaited()
+
+    repository.complete_processing.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_transition_coordination_is_independent_per_acquisition(monkeypatch):
+    processor = _load_processor()
+    _run_with_fast_heartbeat(monkeypatch, processor)
+    first_document = _document()
+    second_document = _document()
+    first_repository, first_gridfs, first_ms2 = _dependencies()
+    second_repository, second_gridfs, second_ms2 = _dependencies()
+    first_write_started = asyncio.Event()
+    allow_first_write = asyncio.Event()
+    second_http_started = asyncio.Event()
+    second_http_cancelled = asyncio.Event()
+    second_periodic_renewal = asyncio.Event()
+    second_renewals = 0
+
+    async def first_delayed_ack(*_args):
+        first_write_started.set()
+        await allow_first_write.wait()
+        return True
+
+    first_repository.complete_processing.side_effect = first_delayed_ack
+
+    async def second_renew(*_args):
+        nonlocal second_renewals
+        second_renewals += 1
+        if second_renewals >= 2:
+            second_periodic_renewal.set()
+        return True
+
+    async def blocked_http(*_args):
+        second_http_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            second_http_cancelled.set()
+            raise
+
+    second_repository.renew_processing_lease.side_effect = second_renew
+    second_ms2.extract.side_effect = blocked_http
+    first_task = asyncio.create_task(
+        _process(
+            processor,
+            first_document,
+            processing_repository=first_repository,
+            gridfs_repository=first_gridfs,
+            ms2_client=first_ms2,
+        )
+    )
+    second_task = None
+    try:
+        await asyncio.wait_for(first_write_started.wait(), timeout=1.0)
+        second_task = asyncio.create_task(
+            _process(
+                processor,
+                second_document,
+                processing_repository=second_repository,
+                gridfs_repository=second_gridfs,
+                ms2_client=second_ms2,
+            )
+        )
+        await asyncio.wait_for(second_http_started.wait(), timeout=1.0)
+        await asyncio.wait_for(second_periodic_renewal.wait(), timeout=1.0)
+        second_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(second_task, timeout=1.0)
+        allow_first_write.set()
+        first_outcome = await asyncio.wait_for(first_task, timeout=1.0)
+    finally:
+        allow_first_write.set()
+        for task in (first_task, second_task):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in (first_task, second_task) if task is not None),
+            return_exceptions=True,
+        )
+
+    assert first_outcome is processor.ProcessingResult.COMPLETED
+    assert second_http_cancelled.is_set()
+    assert second_renewals >= 2
+    first_repository.complete_processing.assert_awaited_once()
+    second_repository.complete_processing.assert_not_awaited()
