@@ -48,5 +48,16 @@ class DocumentModel(BaseModel):
     heartbeat_at: Optional[datetime] = None
     fencing_token: Optional[str] = None
     processing_cycle_id: Optional[str] = None
+    processing_cycle_started_at: Optional[datetime] = None
     attempt_count: int = 0
+    last_attempt_at: Optional[datetime] = None
+    last_error: Optional[str] = None
     next_retry_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    failed_at: Optional[datetime] = None
+
+    # Estado interno de limpieza: None, "pending" o "completed".
+    original_cleanup_status: Optional[str] = None
+    # Instante en que se confirma la ausencia del PDF original y sus chunks.
+    original_deleted_at: Optional[datetime] = None
+    # file_id se conserva como referencia histórica tras confirmar la limpieza.
