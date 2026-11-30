@@ -1308,6 +1308,115 @@ async def test_record_ms2_attempt_propagates_cancellation_without_retry(
 
 
 @pytest.mark.asyncio
+async def test_observe_transition_state_uses_one_bounded_projected_read(
+    repo_with_mocks,
+):
+    repo = repo_with_mocks
+    document_id = str(ObjectId())
+    observed = {
+        "_id": ObjectId(document_id),
+        "status": "completed",
+        "processing_cycle_id": "cycle-a",
+        "worker_id": "worker-a",
+        "fencing_token": "fence-a",
+        "attempt_count": 1,
+        "content": "private extracted text",
+        "page_count": 2,
+    }
+    repo.collection.find_one.return_value = observed
+
+    result = await repo.observe_transition_state(
+        document_id,
+        timeout_seconds=0.25,
+    )
+
+    assert result == observed
+    repo.collection.find_one.assert_awaited_once()
+    query, projection = repo.collection.find_one.await_args.args
+    assert query == {"_id": ObjectId(document_id)}
+    assert projection == {
+        "_id": 1,
+        "status": 1,
+        "processing_cycle_id": 1,
+        "worker_id": 1,
+        "fencing_token": 1,
+        "file_id": 1,
+        "attempt_count": 1,
+        "last_attempt_at": 1,
+        "content": 1,
+        "page_count": 1,
+        "last_error": 1,
+        "next_retry_at": 1,
+    }
+    assert repo.collection.find_one.await_args.kwargs["max_time_ms"] == 250
+    repo.collection.update_one.assert_not_awaited()
+    repo.collection.find_one_and_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_observe_transition_state_enforces_total_client_timeout_without_residue(
+    repo_with_mocks,
+):
+    repo = repo_with_mocks
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def blocked_find_one(*_args, **_kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    repo.collection.find_one.side_effect = blocked_find_one
+    observation = asyncio.create_task(
+        repo.observe_transition_state(
+            str(ObjectId()),
+            timeout_seconds=0.02,
+        )
+    )
+    started_waiter = asyncio.create_task(started.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {observation, started_waiter},
+            timeout=1.0,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        assert started.is_set()
+
+        if observation not in done:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(observation),
+                    timeout=0.5,
+                )
+            except TimeoutError:
+                if not observation.done():
+                    pytest.fail("external timeout safeguard expired")
+            else:
+                pytest.fail("observation completed without its client timeout")
+
+        with pytest.raises(TimeoutError):
+            await observation
+
+        assert observation.done()
+        assert cancelled.is_set()
+        repo.collection.find_one.assert_awaited_once()
+        repo.collection.update_one.assert_not_awaited()
+        repo.collection.find_one_and_update.assert_not_awaited()
+    finally:
+        for task in (observation, started_waiter):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(
+            observation,
+            started_waiter,
+            return_exceptions=True,
+        )
+
+
+@pytest.mark.asyncio
 async def test_complete_processing_builds_exact_atomic_update_and_returns_match(
     monkeypatch, repo_with_mocks
 ):
@@ -1598,6 +1707,22 @@ _RED_FAILURE_MESSAGES = {
     "ms2_invalid_input": "El archivo PDF no es válido.",
     "pdf_too_large": "El archivo PDF supera el tamaño máximo permitido.",
     "pdf_unprocessable": "No se pudo procesar el archivo PDF.",
+    "ms2_http_401": (
+        "No se pudo completar el procesamiento debido a un problema técnico "
+        "del servicio."
+    ),
+    "ms2_http_403": (
+        "No se pudo completar el procesamiento debido a un problema técnico "
+        "del servicio."
+    ),
+    "ms2_http_404": (
+        "No se pudo completar el procesamiento debido a un problema técnico "
+        "del servicio."
+    ),
+    "ms2_http_unclassified": (
+        "No se pudo completar el procesamiento debido a un problema técnico "
+        "del servicio."
+    ),
 }
 _RED_EXHAUSTION_MESSAGES = {
     "attempts_exhausted": "Se agotaron los intentos de procesamiento.",
@@ -1862,6 +1987,7 @@ async def test_fail_exhausted_processing_builds_atomic_priority_pipeline(
         (1.0, "ms2_invalid_input"),
         (1, "attempts_exhausted"),
         (1, "cycle_window_exhausted"),
+        (1, "ms2_invalid_response"),
         (1, "$where"),
         (1, ["ms2_invalid_input"]),
         (1, RuntimeError("do not persist exception text")),
@@ -2006,6 +2132,7 @@ _TRANSIENT_RETRY_CODES = (
     "ms2_timeout",
     "ms2_connection_error",
     "ms2_protocol_error",
+    "ms2_invalid_response",
 )
 
 
@@ -2143,6 +2270,10 @@ async def test_schedule_transient_retry_accepts_only_closed_transient_codes(
         (True, "ms2_http_503"),
         (3.0, "ms2_http_503"),
         (3, "ms2_invalid_input"),
+        (3, "ms2_http_401"),
+        (3, "ms2_http_403"),
+        (3, "ms2_http_404"),
+        (3, "ms2_http_unclassified"),
         (3, "attempts_exhausted"),
         (3, "cycle_window_exhausted"),
         (3, "$where"),
@@ -2199,6 +2330,77 @@ async def test_retry_operations_reject_invalid_retry_instants_before_mongodb(
                 2,
                 next_retry_at,
             )
+    repo.collection.update_one.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["schedule_transient_retry", "release_for_circuit_open"],
+)
+@pytest.mark.parametrize(
+    "next_retry_at",
+    [
+        NOW,
+        NOW - timedelta(milliseconds=1),
+        NOW + timedelta(microseconds=999),
+    ],
+    ids=["equal-now", "past", "rounds-down-to-now"],
+)
+@pytest.mark.asyncio
+async def test_retry_operations_raise_specific_error_for_expired_valid_timestamp(
+    repo_with_mocks, fixed_clock, operation, next_retry_at
+):
+    repo = repo_with_mocks
+    arguments = list(
+        _retry_arguments()
+        if operation == "schedule_transient_retry"
+        else _open_retry_arguments()
+    )
+    arguments[-1] = next_retry_at
+
+    with pytest.raises(ValueError) as raised:
+        await getattr(repo, operation)(*arguments)
+
+    expired_error = getattr(
+        processing_repository, "RetryTimestampExpiredError", None
+    )
+    assert expired_error is not None
+    assert issubclass(expired_error, ValueError)
+    assert isinstance(raised.value, expired_error)
+    repo.collection.update_one.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("operation", "next_retry_at"),
+    [
+        ("schedule_transient_retry", "not-a-datetime"),
+        ("schedule_transient_retry", NOW.replace(tzinfo=None)),
+        ("schedule_transient_retry", NOW.replace(tzinfo=_NoEffectiveOffset())),
+        ("release_for_circuit_open", "not-a-datetime"),
+        ("release_for_circuit_open", NOW.replace(tzinfo=None)),
+        ("release_for_circuit_open", NOW.replace(tzinfo=_NoEffectiveOffset())),
+    ],
+)
+@pytest.mark.asyncio
+async def test_invalid_retry_timestamp_is_not_expiry_specific_error(
+    repo_with_mocks, fixed_clock, operation, next_retry_at
+):
+    repo = repo_with_mocks
+    arguments = list(
+        _retry_arguments()
+        if operation == "schedule_transient_retry"
+        else _open_retry_arguments()
+    )
+    arguments[-1] = next_retry_at
+
+    with pytest.raises(ValueError) as raised:
+        await getattr(repo, operation)(*arguments)
+
+    expired_error = getattr(
+        processing_repository, "RetryTimestampExpiredError", None
+    )
+    if expired_error is not None:
+        assert not isinstance(raised.value, expired_error)
     repo.collection.update_one.assert_not_awaited()
 
 
