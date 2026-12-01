@@ -12,6 +12,7 @@ from pymongo.errors import AutoReconnect
 from src.repository.cycle_history import MAX_EMBEDDED_DOCUMENT_BYTES
 from src.repository import processing_repository as processing_repository_module
 from src.repository.processing_repository import (
+    ManualRetryAcknowledgement,
     ManualRetryResolution,
     ProcessingRepository,
 )
@@ -84,7 +85,8 @@ async def test_manual_retry_atomically_appends_history_and_starts_new_cycle(fixe
         gridfs_repository=gridfs,
     )
 
-    assert result is ManualRetryResolution.ACKNOWLEDGED
+    assert isinstance(result, ManualRetryAcknowledgement)
+    assert result.resolution is ManualRetryResolution.ACKNOWLEDGED
     gridfs.read.assert_awaited_once_with(previous["file_id"])
     collection.update_one.assert_awaited_once()
     query, update = collection.update_one.call_args.args
@@ -95,6 +97,7 @@ async def test_manual_retry_atomically_appends_history_and_starts_new_cycle(fixe
     assert update["$set"]["processing_cycle_started_at"] == NOW
     assert update["$set"]["processing_correlation_id"] == ADMIN_CORRELATION
     new_cycle_id = update["$set"]["processing_cycle_id"]
+    assert result.processing_cycle_id == new_cycle_id
     UUID(new_cycle_id)
     assert new_cycle_id != previous["processing_cycle_id"]
     history = update["$set"]["processing_cycle_history"]
@@ -141,7 +144,7 @@ async def test_new_cycle_timestamp_is_captured_after_original_integrity_check(mo
         gridfs_repository=gridfs,
     )
 
-    assert result is ManualRetryResolution.ACKNOWLEDGED
+    assert isinstance(result, ManualRetryAcknowledgement)
     update = collection.update_one.call_args.args[1]
     assert update["$set"]["processing_cycle_started_at"] == expected_start
 
@@ -157,7 +160,7 @@ async def test_manual_retry_accepts_bson_int64_operational_counters(fixed_clock)
         gridfs_repository=gridfs,
     )
 
-    assert result is ManualRetryResolution.ACKNOWLEDGED
+    assert isinstance(result, ManualRetryAcknowledgement)
     collection.update_one.assert_awaited_once()
 
 
@@ -172,14 +175,12 @@ async def test_manual_retry_accepts_retryable_window_exhaustion_without_attempts
     )
     repository, collection, gridfs = _repository(previous)
 
-    assert (
-        await repository.retry_failed_document(
-            str(previous["_id"]),
-            ADMIN_CORRELATION,
-            gridfs_repository=gridfs,
-        )
-        is ManualRetryResolution.ACKNOWLEDGED
+    result = await repository.retry_failed_document(
+        str(previous["_id"]),
+        ADMIN_CORRELATION,
+        gridfs_repository=gridfs,
     )
+    assert isinstance(result, ManualRetryAcknowledgement)
 
 
 @pytest.mark.asyncio

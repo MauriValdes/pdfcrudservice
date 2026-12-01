@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import math
 from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from numbers import Real
@@ -75,6 +76,20 @@ class ManualRetryResolution(Enum):
     OBSERVED_UNCONFIRMED = "OBSERVED_UNCONFIRMED"
     GUARD_REJECTED = "GUARD_REJECTED"
     UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class ManualRetryAcknowledgement:
+    """An acknowledged manual retry and the exact cycle created by its write."""
+
+    processing_cycle_id: str
+    resolution: ManualRetryResolution = field(
+        default=ManualRetryResolution.ACKNOWLEDGED,
+        init=False,
+    )
+
+
+ManualRetryResult = ManualRetryResolution | ManualRetryAcknowledgement
 
 
 def _validated_cleanup_arguments(
@@ -1191,10 +1206,11 @@ class ProcessingRepository:
         administrative_correlation_id: str,
         *,
         gridfs_repository: GridFSRepository | None = None,
-    ) -> ManualRetryResolution:
+    ) -> ManualRetryResult:
         """Start one new cycle if a failed document and its original are eligible.
 
-        A successful write acknowledgement returns ``ACKNOWLEDGED``. A
+        A successful write acknowledgement returns its exact cycle ID and
+        ``ACKNOWLEDGED`` resolution. A
         readback after an ambiguous write can only return
         ``OBSERVED_UNCONFIRMED``; it never upgrades an observation to an ACK.
         Ineligible/stale snapshots return ``GUARD_REJECTED`` and unresolved
@@ -1384,11 +1400,9 @@ class ProcessingRepository:
                 return ManualRetryResolution.OBSERVED_UNCONFIRMED
             return ManualRetryResolution.UNKNOWN
 
-        return (
-            ManualRetryResolution.ACKNOWLEDGED
-            if result.matched_count == 1
-            else ManualRetryResolution.GUARD_REJECTED
-        )
+        if result.matched_count == 1:
+            return ManualRetryAcknowledgement(processing_cycle_id=cycle_id)
+        return ManualRetryResolution.GUARD_REJECTED
 
     async def fail_processing(
         self,

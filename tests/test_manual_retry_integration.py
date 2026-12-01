@@ -12,6 +12,7 @@ from src.config.config import MONGO_TEST_DATABASE, settings
 from src.database.mongodb import MongoDB
 from src.repository.gridfs_repository import GridFSRepository
 from src.repository.processing_repository import (
+    ManualRetryAcknowledgement,
     ManualRetryResolution,
     ProcessingRepository,
 )
@@ -117,13 +118,19 @@ async def test_two_concurrent_manual_retries_start_exactly_one_cycle(retry_conte
         )
     )
 
-    assert set(outcomes) == {
-        ManualRetryResolution.ACKNOWLEDGED,
-        ManualRetryResolution.GUARD_REJECTED,
-    }
+    assert sum(isinstance(result, ManualRetryAcknowledgement) for result in outcomes) == 1
+    assert sum(
+        result is ManualRetryResolution.GUARD_REJECTED for result in outcomes
+    ) == 1
+    acknowledged = next(
+        result
+        for result in outcomes
+        if isinstance(result, ManualRetryAcknowledgement)
+    )
     document = await db[settings.mongo_collection].find_one(
         {"_id": seeded["document_object_id"]}
     )
+    assert acknowledged.processing_cycle_id == document["processing_cycle_id"]
     assert document["status"] == "pending"
     assert document["attempt_count"] == 0
     assert document["processing_cycle_id"] != seeded["old_cycle"]
@@ -145,12 +152,10 @@ async def test_old_worker_fence_cannot_write_after_manual_retry(retry_context):
     db, resources = retry_context
     seeded = await _insert_failed_document(db, resources)
     repository = ProcessingRepository(db)
-    assert (
-        await repository.retry_failed_document(
-            seeded["document_id"], ADMIN_CORRELATION
-        )
-        is ManualRetryResolution.ACKNOWLEDGED
+    result = await repository.retry_failed_document(
+        seeded["document_id"], ADMIN_CORRELATION
     )
+    assert isinstance(result, ManualRetryAcknowledgement)
 
     completed = await repository.complete_processing(
         seeded["document_id"],

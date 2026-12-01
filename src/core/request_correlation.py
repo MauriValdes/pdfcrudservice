@@ -35,6 +35,9 @@ _TRUSTED_LOG_FIELDS = frozenset(
         "outcome",
         "duration_ms",
         "error_code",
+        "principal_id",
+        "operation",
+        "reason",
     }
 )
 
