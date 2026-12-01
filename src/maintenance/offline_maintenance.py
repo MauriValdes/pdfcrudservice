@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -100,11 +101,9 @@ class JournalCorrupt(ProtocolError):
 
 
 class FileOperatorLock:
-    """Exclusive local operator serialization; intentionally not isolation proof.
+    """OS-locked persistent file for cooperating operators; not isolation proof."""
 
-    A stale lock is never removed automatically. Its owner token and file identity
-    are checked before release so this instance cannot unlink a replacement.
-    """
+    _MAX_HISTORY_BYTES = 1024 * 1024
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -114,55 +113,86 @@ class FileOperatorLock:
 
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        created = False
         try:
             self._fd = os.open(
-                self.path,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                0o600,
+                self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
             )
-        except FileExistsError as error:
-            raise ProtocolError(f"operator lock is occupied: {self.path}") from error
+            created = True
+        except FileExistsError:
+            self._fd = os.open(self.path, os.O_RDWR)
         try:
+            _lock_file(self._fd)
             self._identity = _identity(os.fstat(self._fd))
+            os.lseek(self._fd, 0, os.SEEK_SET)
+            previous = os.read(self._fd, self._MAX_HISTORY_BYTES + 1)
+            state = _read_lock_state(previous)
+            if created:
+                if previous:
+                    raise ProtocolError("new operator lock is not empty")
+            elif state is None or state.get("state") != "released":
+                raise ProtocolError(
+                    "operator lock is incomplete or requires explicit recovery"
+                )
             self._owner_token = str(uuid.uuid4())
-            payload = json.dumps(
-                {
-                    "pid": os.getpid(),
-                    "created_at": _now(),
-                    "purpose": "offline-window",
-                    "owner_token": self._owner_token,
-                },
-                sort_keys=True,
-            ).encode("utf-8")
-            _write_all(self._fd, payload)
-            os.fsync(self._fd)
+            self._append_state("active")
         except BaseException:
-            fd = self._fd
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            finally:
-                self._fd = None
-            self._unlink_if_owned_identity()
+            self._close_fd()
             raise
 
     def release(self) -> None:
         if self._fd is None:
             return
-        close_error = None
-        try:
-            os.close(self._fd)
-        except OSError as error:
-            close_error = error
-        self._fd = None
-        if close_error is not None:
-            raise ProtocolError("could not close operator lock") from close_error
         if not self._path_is_owned():
+            self._close_fd()
             raise ProtocolError("operator lock owner changed; refusing to unlink")
-        self.path.unlink()
-        self._owner_token = None
-        self._identity = None
+        try:
+            self._append_state("released")
+        except BaseException:
+            self._poison_history()
+            raise
+        finally:
+            self._close_fd()
+            self._owner_token = None
+            self._identity = None
+
+    def retain_for_recovery(self) -> None:
+        """Append an operator-review marker, then close the descriptor."""
+        if self._fd is None:
+            return
+        try:
+            if self._path_is_owned():
+                self._append_state("recovery_required")
+        finally:
+            self._close_fd()
+
+    def _append_state(self, state: str) -> None:
+        record = {
+            "state": state,
+            "owner_token": self._owner_token if state == "active" else None,
+            "pid": os.getpid(),
+            "timestamp": _now(),
+        }
+        payload = (
+            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        os.lseek(self._fd, 0, os.SEEK_END)
+        _write_all(self._fd, payload)
+        os.fsync(self._fd)
+
+    def _poison_history(self) -> None:
+        try:
+            os.lseek(self._fd, 0, os.SEEK_END)
+            _write_all(self._fd, b"!invalid-lock-history!\n")
+            os.fsync(self._fd)
+        except BaseException:
+            pass
+
+    def _close_fd(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            _unlock_file(fd)
+            os.close(fd)
 
     def assert_owned(self) -> None:
         if self._fd is None or not self._path_is_owned():
@@ -171,23 +201,21 @@ class FileOperatorLock:
     def _path_is_owned(self) -> bool:
         try:
             before = self.path.stat()
-            if _identity(before) != self._identity:
+            if self._fd is None or _identity(before) != self._identity:
                 return False
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            os.lseek(self._fd, 0, os.SEEK_SET)
+            state = _read_lock_state(
+                os.read(self._fd, self._MAX_HISTORY_BYTES + 1)
+            )
             after = self.path.stat()
             return (
                 _identity(after) == self._identity
-                and payload.get("owner_token") == self._owner_token
+                and state is not None
+                and state.get("state") == "active"
+                and state.get("owner_token") == self._owner_token
             )
         except (FileNotFoundError, OSError, ValueError, TypeError):
             return False
-
-    def _unlink_if_owned_identity(self) -> None:
-        try:
-            if _identity(self.path.stat()) == self._identity:
-                self.path.unlink()
-        except (FileNotFoundError, OSError):
-            pass
 
     def __enter__(self):
         self.acquire()
@@ -319,6 +347,7 @@ class OfflineMaintenance:
         lock = FileOperatorLock(self.lock_path)
         deadline = time.monotonic() + self.settings.total_timeout_seconds
         evidence: list[Evidence] = []
+        self._retain_lock = False
         try:
             lock.acquire()
             journal = DurableJournal(self.journal_path)
@@ -419,12 +448,20 @@ class OfflineMaintenance:
             if isinstance(error, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
                 raise
         finally:
-            try:
-                lock.release()
-            except BaseException:
-                safe = False
-                phase = Phase.ABORTED
-                reason = "aborted closed: operator lock release/ownership failed"
+            if self._retain_lock:
+                try:
+                    lock.retain_for_recovery()
+                except BaseException:
+                    safe = False
+                    phase = Phase.ABORTED
+                    reason = "aborted closed: recovery lock marker could not be persisted"
+            else:
+                try:
+                    lock.release()
+                except BaseException:
+                    safe = False
+                    phase = Phase.ABORTED
+                    reason = "aborted closed: operator lock release/ownership failed"
         return OfflineResult(run_id, phase, safe, reason)
 
     async def _step(
@@ -554,11 +591,17 @@ class OfflineMaintenance:
             done, _ = await asyncio.wait({task}, timeout=timeout)
             if task not in done or time.monotonic() >= call_deadline:
                 task.cancel()
+                await asyncio.sleep(0)
+                if not task.done():
+                    self._retain_lock = True
                 task.add_done_callback(_consume_task_result)
                 raise TimeoutError(f"offline operation timed out: {method}")
             result = task.result()
         except asyncio.CancelledError:
             task.cancel()
+            await asyncio.sleep(0)
+            if not task.done():
+                self._retain_lock = True
             task.add_done_callback(_consume_task_result)
             raise
         if not isinstance(result, Evidence):
@@ -594,6 +637,91 @@ def _write_all(fd: int, payload: bytes) -> None:
 
 def _identity(stat_result) -> tuple[int, int]:
     return stat_result.st_dev, stat_result.st_ino
+
+
+def _read_lock_state(content: bytes) -> dict[str, Any] | None:
+    if (
+        not content
+        or len(content) > FileOperatorLock._MAX_HISTORY_BYTES
+        or not content.endswith(b"\n")
+    ):
+        return None
+    try:
+        records = [json.loads(line) for line in content.splitlines()]
+    except (ValueError, UnicodeDecodeError):
+        return None
+    required = {"state", "owner_token", "pid", "timestamp"}
+    if (
+        not records
+        or not isinstance(records[0], dict)
+        or records[0].get("state") != "active"
+    ):
+        return None
+    for record in records:
+        if (
+            not isinstance(record, dict)
+            or set(record) != required
+            or record.get("state")
+            not in {"active", "released", "recovery_required"}
+            or type(record.get("pid")) is not int
+            or record["pid"] <= 0
+            or not isinstance(record.get("timestamp"), str)
+        ):
+            return None
+        try:
+            timestamp = datetime.fromisoformat(record["timestamp"])
+        except ValueError:
+            return None
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            return None
+        if record["state"] == "active":
+            if not isinstance(record["owner_token"], str) or not record["owner_token"]:
+                return None
+        elif record["owner_token"] is not None:
+            return None
+    for previous, current in zip(records, records[1:]):
+        if previous["state"] not in {"active", "released"} or current[
+            "state"
+        ] not in {"active", "released", "recovery_required"}:
+            return None
+        if previous["state"] == "active" and current["state"] not in {
+            "released",
+            "recovery_required",
+        }:
+            return None
+        if previous["state"] == "released" and current["state"] != "active":
+            return None
+    return records[-1]
+
+
+def _lock_file(fd: int) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, BlockingIOError) as error:
+        raise ProtocolError("operator lock is occupied") from error
+
+
+def _unlock_file(fd: int) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
 
 
 def _consume_task_result(task: asyncio.Task) -> None:

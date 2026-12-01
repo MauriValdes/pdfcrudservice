@@ -125,11 +125,26 @@ are not changed by this module.
 
 ## Lock, journal and timeout guarantees
 
-The exclusive lock serializes operators using the same local filesystem only.
-It stores a random owner token and file identity; release refuses to unlink a
-missing/replaced/foreign lock. Failed acquisition cleans up only a file identity
-created by that attempt. Stale locks are never auto-removed; operator recovery
-must establish ownership and inspect the journal first.
+The lock is a persistent local append-only JSONL file protected by an OS
+advisory exclusive lock: `flock` on Linux and a one-byte `msvcrt.locking` lock
+on Windows. Each record has exactly `state`, `owner_token`, `pid`, and
+`timestamp`. A newly created file starts with `active`; normal release appends
+`released`; an operation that outlives cancellation appends
+`recovery_required`. The only permitted transitions are `active` to `released`
+or `recovery_required`, and `released` to `active`. The first record must be
+`active`; the entire bounded history is validated, including its final newline.
+
+Cooperating operators must use this implementation and the same filesystem
+path; the OS releases the advisory lock when a process closes its descriptor or
+exits. Release validates the token and file identity, appends/fsyncs `released`,
+then closes the handle; it never unlinks the file. A write/fsync failure while
+releasing poisons the history where possible and always closes the descriptor;
+the still-active, invalid, or poisoned state cannot authorize acquisition. A
+process that terminates unexpectedly leaves `active`, which requires explicit
+operator recovery. Empty, incomplete, invalid, oversized, or recovery-pending
+histories are never initialized automatically. This does not exclude
+non-cooperating processes, and advisory-lock guarantees depend on the filesystem
+honoring these primitives.
 
 The JSONL journal loops over short writes, fsyncs each record, requires a final
 newline, and validates sequence/hash links. On append/fsync error the in-memory
@@ -137,7 +152,13 @@ journal is poisoned and no subsequent adapter operation is started. Rollback of
 a partial append is best-effort; a prior durable `operation_started` record is
 retained as ambiguous evidence. An invocation always starts from a fresh
 preflight and never replays an operation from journal state. Incomplete or
-invalid records stop the run for manual review.
+invalid records stop the run for manual review. If cancellation or timeout
+reaches an adapter operation that ignores cancellation, the controller leaves
+the lock file in place even if that task later finishes: external effects may
+still be running or ambiguous. Explicit operator recovery is required;
+cancelling a subprocess/task is not evidence that a Docker action was rolled
+back. No further mutation is authorized when durable intent or outcome evidence
+cannot be written.
 
 File `fsync` is the filesystem/OS durability boundary, not an absolute
 power-loss guarantee: hardware write caches, filesystem bugs, network/synced
@@ -151,6 +172,7 @@ The controller loads `MAINTENANCE_OFFLINE_OPERATION_TIMEOUT_SECONDS` (default
 30) and `MAINTENANCE_OFFLINE_TOTAL_TIMEOUT_SECONDS` (default 900) through
 `MaintenanceSettings`. Each adapter call is bounded by the smaller of its
 operation timeout and remaining total window. A timed-out task is cancelled and
-its later result is discarded; cancellation cannot undo an external side effect,
-so a non-cooperative adapter may leave an ambiguous operation that requires
-preflight/review, never automatic replay.
+its later result is discarded; a still-running, non-cooperative adapter retains
+the lock and leaves an ambiguous operation requiring explicit operator
+recovery, fresh preflight and review, never automatic replay. Cancellation
+cannot undo an external side effect (including a Docker operation).

@@ -617,7 +617,7 @@ class OfflineInventoryScanner:
             await files.find_one({"_id": file_id}, {"_id": 1}) is None
             and await chunks.find_one({"files_id": file_id}, {"_id": 1}) is None
         )
-        
+
 
     @staticmethod
     def _upload_identity(document):

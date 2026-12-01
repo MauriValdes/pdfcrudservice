@@ -201,7 +201,10 @@ def test_lock_is_exclusive_and_released(tmp_path):
     with pytest.raises(ProtocolError, match="lock"):
         FileOperatorLock(path).acquire()
     lock.release()
-    FileOperatorLock(path).acquire()
+    assert path.exists()
+    replacement = FileOperatorLock(path)
+    replacement.acquire()
+    replacement.release()
 
 
 def test_timeout_and_total_window_fail_closed(tmp_path):
@@ -261,7 +264,10 @@ async def test_controller_interruption_is_journaled_and_lock_released(tmp_path):
         await task
 
     assert read_journal(tmp_path / "journal.jsonl")[-1]["phase"] == "aborted"
-    assert not (tmp_path / "operator.lock").exists()
+    assert (tmp_path / "operator.lock").exists()
+    next_operator = FileOperatorLock(tmp_path / "operator.lock")
+    next_operator.acquire()
+    next_operator.release()
 
 
 @pytest.mark.asyncio
@@ -291,8 +297,18 @@ async def test_late_adapter_result_after_timeout_cannot_authorize_or_continue(tm
     assert adapter.calls == ["validate_preconditions"]
     await asyncio.sleep(0)
     assert cancelled.is_set()
+    assert (tmp_path / "operator.lock").exists()
+    with pytest.raises(ProtocolError, match="lock"):
+        FileOperatorLock(tmp_path / "operator.lock").acquire()
+    state = [
+        json.loads(line)
+        for line in (tmp_path / "operator.lock").read_text(encoding="utf-8").splitlines()
+    ]
+    assert state[-1]["state"] == "recovery_required"
     finish_late.set()
     await asyncio.sleep(0)
+    # Even after the detached operation finishes, recovery is operator-controlled.
+    assert (tmp_path / "operator.lock").exists()
 
 
 def test_unexpected_writer_connection_aborts(tmp_path):
@@ -570,9 +586,134 @@ def test_lock_acquire_write_failure_removes_only_its_partial_lock(
     monkeypatch.setattr(
         offline_module.os, "write", lambda *_: (_ for _ in ()).throw(OSError("disk"))
     )
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="disk"):
         FileOperatorLock(lock_path).acquire()
-    assert not lock_path.exists()
+    assert lock_path.exists()
+    monkeypatch.undo()
+    with pytest.raises(ProtocolError, match="incomplete"):
+        FileOperatorLock(lock_path).acquire()
+
+
+@pytest.mark.parametrize("failure", ["write", "fsync"])
+def test_recovery_marker_persistence_failure_never_reauthorizes_lock(
+    tmp_path, monkeypatch, failure
+):
+    lock_path = tmp_path / "operator.lock"
+    lock = FileOperatorLock(lock_path)
+    lock.acquire()
+    if failure == "write":
+        monkeypatch.setattr(
+            offline_module.os,
+            "write",
+            lambda *_: (_ for _ in ()).throw(OSError("marker write failed")),
+        )
+    else:
+        monkeypatch.setattr(
+            offline_module.os,
+            "fsync",
+            lambda *_: (_ for _ in ()).throw(OSError("marker fsync failed")),
+        )
+
+    with pytest.raises(OSError, match="marker"):
+        lock.retain_for_recovery()
+    assert lock._fd is None
+    monkeypatch.undo()
+    with pytest.raises(ProtocolError, match="recovery"):
+        FileOperatorLock(lock_path).acquire()
+
+
+@pytest.mark.parametrize("content", [b"", b'{"state":"active"}', b"{broken\n"])
+def test_empty_or_incomplete_persistent_lock_state_is_not_acquirable(
+    tmp_path, content
+):
+    lock_path = tmp_path / "operator.lock"
+    lock_path.write_bytes(content)
+    with pytest.raises(ProtocolError, match="incomplete"):
+        FileOperatorLock(lock_path).acquire()
+
+
+def test_unexpected_operator_termination_leaves_lock_recovery_required(tmp_path):
+    lock_path = tmp_path / "operator.lock"
+    lock = FileOperatorLock(lock_path)
+    lock.acquire()
+    lock._close_fd()
+    with pytest.raises(ProtocolError, match="recovery"):
+        FileOperatorLock(lock_path).acquire()
+
+
+@pytest.mark.parametrize("failure", ["write", "fsync"])
+def test_release_persistence_failure_closes_descriptor_and_stays_fail_closed(
+    tmp_path, monkeypatch, failure
+):
+    lock_path = tmp_path / "operator.lock"
+    lock = FileOperatorLock(lock_path)
+    lock.acquire()
+    if failure == "write":
+        monkeypatch.setattr(
+            offline_module.os,
+            "write",
+            lambda *_: (_ for _ in ()).throw(OSError("released write failed")),
+        )
+    else:
+        monkeypatch.setattr(
+            offline_module.os,
+            "fsync",
+            lambda *_: (_ for _ in ()).throw(OSError("released fsync failed")),
+        )
+
+    with pytest.raises(OSError, match="released"):
+        lock.release()
+    assert lock._fd is None
+    monkeypatch.undo()
+    with pytest.raises(ProtocolError, match="incomplete|recovery"):
+        FileOperatorLock(lock_path).acquire()
+
+
+def test_lock_history_above_read_limit_is_rejected_not_prefix_accepted(
+    tmp_path, monkeypatch
+):
+    lock_path = tmp_path / "operator.lock"
+    monkeypatch.setattr(FileOperatorLock, "_MAX_HISTORY_BYTES", 80)
+    lock_path.write_text(
+        json.dumps(
+            {
+                "state": "active",
+                "owner_token": "owner",
+                "pid": 1,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ProtocolError, match="incomplete"):
+        FileOperatorLock(lock_path).acquire()
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [{"state": "released", "owner_token": None, "pid": 1,
+          "timestamp": "2026-01-01T00:00:00+00:00"}],
+        [{"state": "active", "owner_token": "owner", "pid": 1}],
+        [
+            {"state": "active", "owner_token": "owner", "pid": 1,
+             "timestamp": "2026-01-01T00:00:00+00:00"},
+            {"state": "recovery_required", "owner_token": None, "pid": 1,
+             "timestamp": "2026-01-01T00:00:01+00:00"},
+            {"state": "active", "owner_token": "another", "pid": 1,
+             "timestamp": "2026-01-01T00:00:02+00:00"},
+        ],
+    ],
+)
+def test_invalid_first_record_schema_or_transition_is_rejected(tmp_path, records):
+    lock_path = tmp_path / "operator.lock"
+    lock_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records),
+        encoding="utf-8",
+    )
+    with pytest.raises(ProtocolError, match="incomplete"):
+        FileOperatorLock(lock_path).acquire()
 
 
 def test_lock_release_does_not_delete_replacement_owned_by_another_process(tmp_path):
@@ -586,6 +727,7 @@ def test_lock_release_does_not_delete_replacement_owned_by_another_process(tmp_p
     with pytest.raises(ProtocolError, match="owner"):
         lock.release()
     assert lock_path.read_text(encoding="utf-8") == "other owner"
+    assert lock._fd is None
 
 
 def test_lock_loss_after_preflight_blocks_next_adapter_action(tmp_path, monkeypatch):
@@ -622,6 +764,7 @@ def test_lock_loss_after_preflight_blocks_next_adapter_action(tmp_path, monkeypa
     assert (tmp_path / "operator.lock").read_text(encoding="utf-8") == (
         "replacement owner"
     )
+    assert owned_locks[0]._fd is None
 
 
 def test_maintenance_environment_timeouts_reach_offline_controller(tmp_path, monkeypatch):
