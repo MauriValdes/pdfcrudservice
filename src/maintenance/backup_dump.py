@@ -315,6 +315,7 @@ class TemporaryMongoDump:
         *,
         temporary_directory: str | Path,
         timeout_seconds: float = 600,
+        max_archive_bytes: int | None = None,
     ):
         if (
             isinstance(timeout_seconds, bool)
@@ -325,10 +326,32 @@ class TemporaryMongoDump:
         self.runner = runner
         self.temporary_directory = Path(temporary_directory)
         self.timeout_seconds = float(timeout_seconds)
+        if max_archive_bytes is not None and (
+            isinstance(max_archive_bytes, bool)
+            or not isinstance(max_archive_bytes, int)
+            or max_archive_bytes <= 0
+        ):
+            raise ValueError("maximum archive size must be a positive integer")
+        self.max_archive_bytes = max_archive_bytes
 
     async def dump(
-        self, window: OfflineWindow, request: DumpRequest
+        self,
+        window: OfflineWindow,
+        request: DumpRequest,
+        *,
+        max_archive_bytes: int | None = None,
     ) -> Path:
+        byte_limit = (
+            self.max_archive_bytes
+            if max_archive_bytes is None
+            else max_archive_bytes
+        )
+        if byte_limit is not None and (
+            isinstance(byte_limit, bool)
+            or not isinstance(byte_limit, int)
+            or byte_limit <= 0
+        ):
+            raise ValueError("maximum archive size must be a positive integer")
         directory = self._validate_directory()
         action_lock = window.serialize_actions()
         async with action_lock:
@@ -394,6 +417,7 @@ class TemporaryMongoDump:
                         operation_deadline - time.monotonic(),
                         self._effective_timeout(window),
                     ),
+                    max_archive_bytes=byte_limit,
                 )
                 output.flush()
                 os.fsync(output.fileno())
@@ -476,7 +500,12 @@ class TemporaryMongoDump:
         return remaining
 
     async def _copy_process_output(
-        self, process: DumpProcess, output, timeout: float
+        self,
+        process: DumpProcess,
+        output,
+        timeout: float,
+        *,
+        max_archive_bytes: int | None = None,
     ) -> int:
         if process.stdout is None:
             raise BackupDumpFailed("mongodump output pipe was not created")
@@ -488,6 +517,13 @@ class TemporaryMongoDump:
                 chunk = await process.stdout.read(_CHUNK_SIZE)
                 if not chunk:
                     return
+                if (
+                    max_archive_bytes is not None
+                    and copied + len(chunk) > max_archive_bytes
+                ):
+                    raise BackupDumpFailed(
+                        "mongodump exceeded the configured temporary storage limit"
+                    )
                 output.write(chunk)
                 copied += len(chunk)
 

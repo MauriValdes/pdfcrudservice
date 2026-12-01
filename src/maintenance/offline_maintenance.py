@@ -141,6 +141,11 @@ class OfflineWindow:
         return self._journal
 
     @property
+    def operator_lock_path(self) -> Path:
+        """Path of the already-owned offline lock; callers must not reacquire it."""
+        return self._lock.path
+
+    @property
     def remaining_seconds(self) -> float:
         return max(0.0, self._expires_at - time.monotonic())
 

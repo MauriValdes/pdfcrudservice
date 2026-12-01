@@ -458,6 +458,19 @@ async def test_dump_creates_only_private_temporary_archive_and_journals_success(
 
 
 @pytest.mark.asyncio
+async def test_dump_enforces_limit_during_incremental_archive_write(tmp_path):
+    target = private_directory(tmp_path / "private")
+    window = FakeWindow(target)
+    runner = FakeRunner(process=FakeProcess(b"x" * 128))
+    dumper = TemporaryMongoDump(
+        runner, temporary_directory=target
+    )
+    with pytest.raises(BackupDumpFailed, match="storage limit"):
+        await dumper.dump(window, REQUEST, max_archive_bytes=16)
+    assert not list(target.glob("mongo-dump-*.archive.tmp"))
+
+
+@pytest.mark.asyncio
 async def test_missing_or_incompatible_tool_fails_before_creating_archive(tmp_path):
     target = private_directory(tmp_path / "private")
     window = FakeWindow(target)
