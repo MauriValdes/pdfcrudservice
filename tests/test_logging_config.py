@@ -23,6 +23,7 @@ no se ve afectada.
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import sys
 
@@ -42,6 +43,14 @@ from src.core.logging_config import (
     redact_uri,
     redact_value,
     resolve_log_level,
+)
+from src.core.request_correlation import (
+    CorrelationContextMiddleware,
+    get_correlation_id,
+    reset_correlation_id,
+    reset_rejected_header_values,
+    set_correlation_id,
+    set_rejected_header_values,
 )
 
 SERVICE_NAME = "ms3-crud"
@@ -568,6 +577,91 @@ def test_excepcion_se_registra_con_traceback(clean_env, capsys):
     assert "Traceback" in record["exception"]
     assert "ValueError" in record["exception"]
     assert "boom de prueba" in record["exception"]
+
+
+def test_excepcion_json_redacta_correlacion_y_headers_rechazados(
+    clean_env, capsys
+):
+    configure_logging(SERVICE_NAME)
+    correlation_id = "request-correlation-private"
+    rejected_header = "rejected-header-private"
+    correlation_token = set_correlation_id(correlation_id)
+    rejected_token = set_rejected_header_values([rejected_header.encode("ascii")])
+    try:
+        try:
+            raise RuntimeError(
+                f"safe database failure; correlation={correlation_id}; "
+                f"header={rejected_header}"
+            )
+        except RuntimeError:
+            logging.getLogger("src.api.docs_api").exception(
+                "request processing failed: %s %s",
+                correlation_id,
+                rejected_header,
+            )
+    finally:
+        reset_rejected_header_values(rejected_token)
+        reset_correlation_id(correlation_token)
+
+    raw_json = capsys.readouterr().err
+    record = emitted(raw_json)[0]
+    serialized = json.dumps(record)
+    assert "RuntimeError" in record["exception"]
+    assert "safe database failure" in record["exception"]
+    assert "request processing failed" in record["message"]
+    assert correlation_id not in serialized
+    assert rejected_header not in serialized
+    assert record["correlation_id_hash"] == hashlib.sha256(
+        correlation_id.encode("ascii")
+    ).hexdigest()
+
+
+def test_middleware_exception_json_redacts_effective_and_rejected_header_values(
+    clean_env, capsys
+):
+    import asyncio
+
+    configure_logging(SERVICE_NAME)
+    rejected_values = (b"rejected-secret-alpha", b"rejected-secret-beta")
+    sent = []
+
+    async def app(scope, receive, send):
+        raise RuntimeError(
+            "safe operation diagnostic; "
+            f"effective={get_correlation_id()}; "
+            f"rejected={rejected_values[0].decode()}:{rejected_values[1].decode()}"
+        )
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(
+        CorrelationContextMiddleware(app)(
+            {
+                "type": "http",
+                "path": "/",
+                "method": "GET",
+                "headers": [
+                    (b"x-correlation-id", rejected_values[0]),
+                    (b"x-correlation-id", rejected_values[1]),
+                ],
+            },
+            None,
+            send,
+        )
+    )
+
+    raw_json = capsys.readouterr().err
+    record = emitted(raw_json)[0]
+    effective_id = dict(sent[0]["headers"])[b"X-Correlation-ID"].decode("ascii")
+    serialized = json.dumps(record)
+    assert sent[0]["status"] == 500
+    assert "safe operation diagnostic" in record["exception"]
+    assert effective_id not in serialized
+    assert all(value.decode() not in serialized for value in rejected_values)
+    assert record["correlation_id_hash"] == hashlib.sha256(
+        effective_id.encode("ascii")
+    ).hexdigest()
 
 
 def test_excepcion_con_causa_explicita_incluye_la_cadena_completa(clean_env, capsys):
