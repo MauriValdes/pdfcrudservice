@@ -461,9 +461,19 @@ class FileOperatorLock:
     def _require_journal_quiescent(records: list[dict[str, Any]]) -> None:
         pending_controller: dict[tuple[str, str, str], int] = {}
         pending_reconcile: dict[tuple[str, str, str, str], int] = {}
+        pending_dumps: dict[tuple[str, str], int] = {}
         for record in records:
             event = record.get("event")
-            if event == "operation_started":
+            if event == "backup_dump_started":
+                key = (record["run_id"], record.get("temporary_name", ""))
+                pending_dumps[key] = pending_dumps.get(key, 0) + 1
+            elif event in {"backup_dump_completed", "backup_dump_failed"}:
+                key = (record["run_id"], record.get("temporary_name", ""))
+                if pending_dumps.get(key, 0) > 1:
+                    pending_dumps[key] -= 1
+                else:
+                    pending_dumps.pop(key, None)
+            elif event == "operation_started":
                 key = (record["run_id"], record["phase"], record["operation"])
                 pending_controller[key] = pending_controller.get(key, 0) + 1
             elif event in {"operation_completed", "operation_outcome_ambiguous"}:
@@ -483,7 +493,7 @@ class FileOperatorLock:
                     pending_reconcile[key] -= 1
                 else:
                     pending_reconcile.pop(key, None)
-        if pending_controller or pending_reconcile:
+        if pending_controller or pending_reconcile or pending_dumps:
             raise ProtocolError(
                 "journal contains an operation without a durable terminal outcome"
             )

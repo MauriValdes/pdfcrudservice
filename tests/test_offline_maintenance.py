@@ -332,6 +332,32 @@ def test_explicit_recovery_rejects_unmatched_journal_intent(tmp_path):
         FileOperatorLock(lock_path).acquire()
 
 
+def test_explicit_recovery_rejects_unfinished_backup_dump_and_retains_lock(tmp_path):
+    lock_path = tmp_path / "operator.lock"
+    journal_path = tmp_path / "journal.jsonl"
+    journal = DurableJournal(journal_path)
+    journal.append("interrupted-run", Phase.RECONCILE, "run_started")
+    journal.append(
+        "interrupted-run",
+        Phase.BACKUP,
+        "backup_dump_started",
+        temporary_name="mongo-dump-pending.archive.tmp",
+    )
+    lock = FileOperatorLock(lock_path)
+    lock.acquire()
+    lock.bind_recovery_context(journal_path, "interrupted-run")
+    lock.retain_for_recovery()
+
+    with pytest.raises(ProtocolError, match="without a durable terminal"):
+        FileOperatorLock.recover_explicitly(
+            lock_path,
+            journal_path,
+            operator_confirmation=FileOperatorLock.RECOVERY_CONFIRMATION,
+        )
+    with pytest.raises(ProtocolError, match="explicit recovery"):
+        FileOperatorLock(lock_path).acquire()
+
+
 def test_explicit_recovery_rejects_journal_not_bound_to_lock_and_run(tmp_path):
     lock_path = tmp_path / "operator.lock"
     journal_path = tmp_path / "interrupted.jsonl"
