@@ -16,6 +16,8 @@ ENVIRONMENT = (
     "MAINTENANCE_BATCH_SIZE",
     "MAINTENANCE_POLL_INTERVAL_SECONDS",
     "MAINTENANCE_OPERATION_TIMEOUT_SECONDS",
+    "MAINTENANCE_OFFLINE_OPERATION_TIMEOUT_SECONDS",
+    "MAINTENANCE_OFFLINE_TOTAL_TIMEOUT_SECONDS",
 )
 
 
@@ -33,6 +35,8 @@ def test_defaults_disabled_and_entrypoint_is_inert(monkeypatch):
     assert settings.batch_size > 0
     assert settings.poll_interval_seconds > 0
     assert settings.operation_timeout_seconds > 0
+    assert settings.offline_operation_timeout_seconds > 0
+    assert settings.offline_total_timeout_seconds > 0
 
     lifecycle_factory = Mock()
     asyncio.run(
@@ -50,12 +54,16 @@ def test_environment_settings_are_parsed(monkeypatch):
     monkeypatch.setenv("MAINTENANCE_BATCH_SIZE", "25")
     monkeypatch.setenv("MAINTENANCE_POLL_INTERVAL_SECONDS", "2.5")
     monkeypatch.setenv("MAINTENANCE_OPERATION_TIMEOUT_SECONDS", "8")
+    monkeypatch.setenv("MAINTENANCE_OFFLINE_OPERATION_TIMEOUT_SECONDS", "12")
+    monkeypatch.setenv("MAINTENANCE_OFFLINE_TOTAL_TIMEOUT_SECONDS", "300")
 
     config = Settings()
     assert config.enabled is True
     assert config.batch_size == 25
     assert config.poll_interval_seconds == 2.5
     assert config.operation_timeout_seconds == 8.0
+    assert config.offline_operation_timeout_seconds == 12.0
+    assert config.offline_total_timeout_seconds == 300.0
 
 
 @pytest.mark.parametrize(
@@ -69,6 +77,8 @@ def test_environment_settings_are_parsed(monkeypatch):
         ("MAINTENANCE_POLL_INTERVAL_SECONDS", "inf"),
         ("MAINTENANCE_OPERATION_TIMEOUT_SECONDS", "-1"),
         ("MAINTENANCE_OPERATION_TIMEOUT_SECONDS", "nan"),
+        ("MAINTENANCE_OFFLINE_OPERATION_TIMEOUT_SECONDS", "0"),
+        ("MAINTENANCE_OFFLINE_TOTAL_TIMEOUT_SECONDS", "inf"),
     ],
 )
 def test_rejects_invalid_sizes_intervals_and_timeouts(monkeypatch, name, value):

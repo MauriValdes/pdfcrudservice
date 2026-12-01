@@ -1,0 +1,636 @@
+"""Fail-closed offline maintenance protocol tests (fakes are never proof)."""
+
+import asyncio
+import json
+
+import pytest
+
+from src.maintenance import offline_maintenance as offline_module
+from src.maintenance.offline_maintenance import (
+    Evidence,
+    FileOperatorLock,
+    JournalCorrupt,
+    OfflineMaintenance,
+    OfflineSettings,
+    Phase,
+    ProtocolError,
+    read_journal,
+)
+
+
+class FakeAdapter:
+    def __init__(self, *, failure=None, simulated=True, unexpected=False):
+        self.failure = failure
+        self.simulated = simulated
+        self.unexpected = unexpected
+        self.calls = []
+
+    async def _result(self, operation):
+        self.calls.append(operation)
+        if self.failure == operation:
+            raise RuntimeError(f"injected failure: {operation}")
+        required_details = {
+            "validate_preconditions": {"preconditions_valid": True},
+            "preflight": {"writer_inventory_complete": True},
+            "quarantine_network": {
+                "all_writer_routes_blocked": True,
+                "existing_sessions_blocked": True,
+                "external_writers_enumerated": True,
+            },
+            "control_restarts": {"writer_restarts_disabled": True},
+            "drain_writers": {"writers_drained": True},
+            "recover_mongo": {
+                "journal_recovered": True,
+                "same_volume": True,
+                "writers_absent": True,
+            },
+            "wait_mongo_ready": {"mongo_ready": True},
+            "probe_offline_allowed": {"connection_allowed": True},
+            "probe_writer_denied": {"connection_denied": True},
+        }
+        return Evidence(
+            operation,
+            verified=True,
+            simulated=self.simulated,
+            details={
+                **required_details.get(operation, {}),
+                **(
+                    {"unexpected_connections": self.unexpected}
+                    if operation == "inspect_connections"
+                    else {}
+                ),
+            },
+        )
+
+    async def validate_preconditions(self, *, phase):
+        result = await self._result("validate_preconditions")
+        return Evidence(
+            result.operation,
+            result.verified,
+            result.simulated,
+            {**result.details, "phase": phase.value},
+        )
+
+    async def preflight(self):
+        return await self._result("preflight")
+
+    async def quarantine_network(self):
+        return await self._result("quarantine_network")
+
+    async def control_restarts(self):
+        return await self._result("control_restarts")
+
+    async def drain_writers(self):
+        return await self._result("drain_writers")
+
+    async def recover_mongo(self):
+        return await self._result("recover_mongo")
+
+    async def wait_mongo_ready(self):
+        return await self._result("wait_mongo_ready")
+
+    async def probe_offline_allowed(self):
+        return await self._result("probe_offline_allowed")
+
+    async def probe_writer_denied(self):
+        return await self._result("probe_writer_denied")
+
+    async def inspect_connections(self):
+        return await self._result("inspect_connections")
+
+
+def test_fake_evidence_never_grants_safe_to_mutate(tmp_path):
+    result = asyncio.run(
+        OfflineMaintenance(
+            FakeAdapter(simulated=True),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert result.safe_to_mutate is False
+
+
+def test_production_gate_stays_closed_until_6_9_1_is_integrated(tmp_path):
+    result = asyncio.run(
+        OfflineMaintenance(
+            FakeAdapter(),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    # The gate is not configurable in this unit, even for real-looking evidence.
+    assert result.safe_to_mutate is False
+
+
+def test_simulated_evidence_never_grants_gate(tmp_path):
+    result = asyncio.run(
+        OfflineMaintenance(
+            FakeAdapter(simulated=True),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert not result.safe_to_mutate
+
+
+def test_even_complete_real_looking_evidence_never_opens_production_gate(tmp_path):
+    result = asyncio.run(
+        OfflineMaintenance(
+            FakeAdapter(simulated=False),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+            settings=OfflineSettings(),
+        ).run()
+    )
+    assert result.safe_to_mutate is False
+    assert not hasattr(result, "authorization")
+
+
+def test_configurable_production_gate_is_not_a_supported_setting():
+    with pytest.raises(TypeError, match="production_gate_enabled"):
+        OfflineSettings(production_gate_enabled=True)
+
+
+def test_failed_phase_aborts_closed_and_journals_failure(tmp_path):
+    adapter = FakeAdapter(failure="recover_mongo")
+    result = asyncio.run(
+        OfflineMaintenance(
+            adapter,
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert result.safe_to_mutate is False
+    assert "recover_mongo" in adapter.calls
+    assert read_journal(tmp_path / "journal.jsonl")[-1]["phase"] == "aborted"
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "preflight",
+        "quarantine_network",
+        "control_restarts",
+        "drain_writers",
+        "recover_mongo",
+        "wait_mongo_ready",
+        "probe_offline_allowed",
+        "probe_writer_denied",
+        "inspect_connections",
+    ],
+)
+def test_any_gate_operation_failure_aborts_closed(tmp_path, operation):
+    result = asyncio.run(
+        OfflineMaintenance(
+            FakeAdapter(failure=operation),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert result.safe_to_mutate is False
+
+
+def test_lock_is_exclusive_and_released(tmp_path):
+    path = tmp_path / "operator.lock"
+    lock = FileOperatorLock(path)
+    lock.acquire()
+    with pytest.raises(ProtocolError, match="lock"):
+        FileOperatorLock(path).acquire()
+    lock.release()
+    FileOperatorLock(path).acquire()
+
+
+def test_timeout_and_total_window_fail_closed(tmp_path):
+    class SlowAdapter(FakeAdapter):
+        async def preflight(self):
+            await asyncio.sleep(0.05)
+            return await self._result("preflight")
+
+    result = asyncio.run(
+        OfflineMaintenance(
+            SlowAdapter(),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+            settings=OfflineSettings(operation_timeout_seconds=0.005),
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert not result.safe_to_mutate
+
+
+def test_total_window_timeout_fails_closed(tmp_path):
+    class SlowAdapter(FakeAdapter):
+        async def preflight(self):
+            await asyncio.sleep(0.05)
+            return await self._result("preflight")
+
+    result = asyncio.run(
+        OfflineMaintenance(
+            SlowAdapter(),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+            settings=OfflineSettings(total_timeout_seconds=0.005),
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert not result.safe_to_mutate
+
+
+@pytest.mark.asyncio
+async def test_controller_interruption_is_journaled_and_lock_released(tmp_path):
+    entered = asyncio.Event()
+
+    class InterruptedAdapter(FakeAdapter):
+        async def drain_writers(self):
+            entered.set()
+            await asyncio.Event().wait()
+
+    runner = OfflineMaintenance(
+        InterruptedAdapter(),
+        journal_path=tmp_path / "journal.jsonl",
+        lock_path=tmp_path / "operator.lock",
+    )
+    task = asyncio.create_task(runner.run())
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert read_journal(tmp_path / "journal.jsonl")[-1]["phase"] == "aborted"
+    assert not (tmp_path / "operator.lock").exists()
+
+
+@pytest.mark.asyncio
+async def test_late_adapter_result_after_timeout_cannot_authorize_or_continue(tmp_path):
+    cancelled = asyncio.Event()
+    finish_late = asyncio.Event()
+
+    class CancellationIgnoringAdapter(FakeAdapter):
+        async def preflight(self):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await finish_late.wait()
+                return await self._result("preflight")
+
+    adapter = CancellationIgnoringAdapter()
+    runner = OfflineMaintenance(
+        adapter,
+        journal_path=tmp_path / "journal.jsonl",
+        lock_path=tmp_path / "operator.lock",
+        settings=OfflineSettings(operation_timeout_seconds=0.01),
+    )
+    result = await runner.run()
+    assert result.phase is Phase.ABORTED
+    assert result.safe_to_mutate is False
+    assert adapter.calls == ["validate_preconditions"]
+    await asyncio.sleep(0)
+    assert cancelled.is_set()
+    finish_late.set()
+    await asyncio.sleep(0)
+
+
+def test_unexpected_writer_connection_aborts(tmp_path):
+    result = asyncio.run(
+        OfflineMaintenance(
+            FakeAdapter(unexpected=True),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert not result.safe_to_mutate
+
+
+@pytest.mark.parametrize(
+    ("requested", "returned"),
+    [
+        ("preflight", "probe_offline_allowed"),
+        ("preflight", "unknown_operation"),
+        ("validate_preconditions", "preflight"),
+    ],
+)
+def test_evidence_operation_must_match_requested_known_operation(
+    tmp_path, requested, returned
+):
+    class MismatchedAdapter(FakeAdapter):
+        async def preflight(self):
+            return Evidence(returned, True, True, {"writer_inventory_complete": True})
+
+        async def validate_preconditions(self, *, phase):
+            return Evidence(
+                returned,
+                True,
+                True,
+                {"preconditions_valid": True, "phase": phase.value},
+            )
+
+    result = asyncio.run(
+        OfflineMaintenance(
+            MismatchedAdapter(),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert not result.safe_to_mutate
+    calls = read_journal(tmp_path / "journal.jsonl")
+    assert calls[-1]["event"] == "run_aborted"
+    if requested == "validate_preconditions":
+        assert not any(record.get("operation") == "preflight" for record in calls)
+
+
+@pytest.mark.parametrize(
+    ("operation", "field", "invalid"),
+    [
+        ("preflight", "writer_inventory_complete", 1),
+        ("preflight", "writer_inventory_complete", "true"),
+        ("validate_preconditions", "preconditions_valid", 1),
+        ("inspect_connections", "unexpected_connections", 0),
+        ("inspect_connections", "unexpected_connections", "false"),
+    ],
+)
+def test_evidence_fields_require_strict_boolean_values(
+    tmp_path, operation, field, invalid
+):
+    class InvalidDetailsAdapter(FakeAdapter):
+        async def _result(self, operation_name):
+            result = await super()._result(operation_name)
+            if operation_name == operation:
+                details = dict(result.details)
+                details[field] = invalid
+                return Evidence(
+                    result.operation,
+                    result.verified,
+                    result.simulated,
+                    details,
+                )
+            return result
+
+    result = asyncio.run(
+        OfflineMaintenance(
+            InvalidDetailsAdapter(),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert not result.safe_to_mutate
+    assert read_journal(tmp_path / "journal.jsonl")[-1]["event"] == "run_aborted"
+
+
+@pytest.mark.parametrize(
+    ("verified", "simulated"),
+    [(1, False), (True, 0), (True, "false")],
+)
+def test_evidence_flags_must_be_actual_booleans(tmp_path, verified, simulated):
+    class InvalidFlagAdapter(FakeAdapter):
+        async def preflight(self):
+            return Evidence(
+                "preflight", verified=verified, simulated=simulated,
+                details={"writer_inventory_complete": True},
+            )
+
+    result = asyncio.run(
+        OfflineMaintenance(
+            InvalidFlagAdapter(),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert not result.safe_to_mutate
+    assert read_journal(tmp_path / "journal.jsonl")[-1]["event"] == "run_aborted"
+
+
+def test_precondition_evidence_must_match_current_phase(tmp_path):
+    class StalePreconditionAdapter(FakeAdapter):
+        async def validate_preconditions(self, *, phase):
+            result = await self._result("validate_preconditions")
+            return Evidence(
+                result.operation,
+                result.verified,
+                result.simulated,
+                {**result.details, "phase": Phase.PREFLIGHT.value},
+            )
+
+    result = asyncio.run(
+        OfflineMaintenance(
+            StalePreconditionAdapter(),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert read_journal(tmp_path / "journal.jsonl")[-1]["event"] == "run_aborted"
+
+
+def test_journal_requires_explicit_false_connection_census(tmp_path):
+    class MissingCensus(FakeAdapter):
+        async def inspect_connections(self):
+            return Evidence("inspect_connections", True, True, {})
+
+    result = asyncio.run(
+        OfflineMaintenance(
+            MissingCensus(),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert not result.safe_to_mutate
+
+
+def test_interrupted_journal_requires_fresh_preflight_and_never_resumes_action(tmp_path):
+    journal = tmp_path / "journal.jsonl"
+    journal.write_text("", encoding="utf-8")
+    first = FakeAdapter(failure="drain_writers")
+    asyncio.run(
+        OfflineMaintenance(
+            first, journal_path=journal, lock_path=tmp_path / "lock"
+        ).run()
+    )
+    second = FakeAdapter()
+    result = asyncio.run(
+        OfflineMaintenance(
+            second, journal_path=journal, lock_path=tmp_path / "lock"
+        ).run()
+    )
+    assert second.calls[:2] == ["validate_preconditions", "preflight"]
+    assert result.safe_to_mutate is False
+    assert second.calls.count("preflight") == 1
+
+
+def test_hash_chain_corruption_is_rejected(tmp_path):
+    journal = tmp_path / "journal.jsonl"
+    asyncio.run(
+        OfflineMaintenance(
+            FakeAdapter(failure="preflight"),
+            journal_path=journal,
+            lock_path=tmp_path / "lock",
+        ).run()
+    )
+    lines = journal.read_text(encoding="utf-8").splitlines()
+    record = json.loads(lines[0])
+    record["phase"] = "complete"
+    lines[0] = json.dumps(record)
+    journal.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(JournalCorrupt):
+        read_journal(journal)
+
+
+def test_journal_rejects_valid_json_without_record_terminator(tmp_path):
+    journal = tmp_path / "journal.jsonl"
+    asyncio.run(
+        OfflineMaintenance(
+            FakeAdapter(failure="preflight"),
+            journal_path=journal,
+            lock_path=tmp_path / "lock",
+        ).run()
+    )
+    journal.write_bytes(journal.read_bytes().rstrip(b"\n"))
+    with pytest.raises(JournalCorrupt, match="incomplete"):
+        read_journal(journal)
+
+
+def test_short_writes_are_completed_before_fsync(tmp_path, monkeypatch):
+    actual_write = offline_module.os.write
+    chunks = []
+
+    def short_write(fd, data):
+        piece = data[: max(1, len(data) // 3)]
+        chunks.append(len(piece))
+        return actual_write(fd, piece)
+
+    monkeypatch.setattr(offline_module.os, "write", short_write)
+    journal = offline_module.DurableJournal(tmp_path / "journal.jsonl")
+    journal.append("run", Phase.PREFLIGHT, "test")
+    assert len(chunks) > 1
+    assert read_journal(tmp_path / "journal.jsonl")[0]["event"] == "test"
+
+
+def test_journal_fsync_failure_prevents_all_external_adapter_calls(tmp_path, monkeypatch):
+    fsync = offline_module.os.fsync
+    count = 0
+
+    def fail_journal_fsync(fd):
+        nonlocal count
+        count += 1
+        if count == 2:  # lock fsync succeeds; durable run_started fails
+            raise OSError("injected fsync failure")
+        return fsync(fd)
+
+    monkeypatch.setattr(offline_module.os, "fsync", fail_journal_fsync)
+    adapter = FakeAdapter()
+    result = asyncio.run(
+        OfflineMaintenance(
+            adapter,
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert adapter.calls == []
+
+
+def test_durable_intent_failure_prevents_the_named_adapter_action(tmp_path, monkeypatch):
+    fsync = offline_module.os.fsync
+    count = 0
+
+    def fail_before_preflight(fileno):
+        nonlocal count
+        count += 1
+        # lock, run_started, precondition intent/completion, then preflight intent
+        if count == 5:
+            raise OSError("intent did not become durable")
+        return fsync(fileno)
+
+    monkeypatch.setattr(offline_module.os, "fsync", fail_before_preflight)
+    adapter = FakeAdapter()
+    result = asyncio.run(
+        OfflineMaintenance(
+            adapter,
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert adapter.calls == ["validate_preconditions"]
+
+
+def test_lock_acquire_write_failure_removes_only_its_partial_lock(
+    tmp_path, monkeypatch
+):
+    lock_path = tmp_path / "operator.lock"
+    monkeypatch.setattr(
+        offline_module.os, "write", lambda *_: (_ for _ in ()).throw(OSError("disk"))
+    )
+    with pytest.raises(OSError):
+        FileOperatorLock(lock_path).acquire()
+    assert not lock_path.exists()
+
+
+def test_lock_release_does_not_delete_replacement_owned_by_another_process(tmp_path):
+    lock_path = tmp_path / "operator.lock"
+    lock = FileOperatorLock(lock_path)
+    lock.acquire()
+    os_fd = lock._fd
+    offline_module.os.ftruncate(os_fd, 0)
+    offline_module.os.lseek(os_fd, 0, offline_module.os.SEEK_SET)
+    offline_module.os.write(os_fd, b"other owner")
+    with pytest.raises(ProtocolError, match="owner"):
+        lock.release()
+    assert lock_path.read_text(encoding="utf-8") == "other owner"
+
+
+def test_lock_loss_after_preflight_blocks_next_adapter_action(tmp_path, monkeypatch):
+    owned_locks = []
+    original_acquire = FileOperatorLock.acquire
+
+    def capture_lock(lock):
+        original_acquire(lock)
+        owned_locks.append(lock)
+
+    monkeypatch.setattr(FileOperatorLock, "acquire", capture_lock)
+
+    class LockChangingAdapter(FakeAdapter):
+        async def validate_preconditions(self, *, phase):
+            result = await super().validate_preconditions(phase=phase)
+            if phase is Phase.PREFLIGHT:
+                fd = owned_locks[0]._fd
+                offline_module.os.ftruncate(fd, 0)
+                offline_module.os.lseek(fd, 0, offline_module.os.SEEK_SET)
+                offline_module.os.write(fd, b"replacement owner")
+            return result
+
+    adapter = LockChangingAdapter()
+    result = asyncio.run(
+        OfflineMaintenance(
+            adapter,
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    assert result.safe_to_mutate is False
+    assert adapter.calls == ["validate_preconditions"]
+    assert (tmp_path / "operator.lock").read_text(encoding="utf-8") == (
+        "replacement owner"
+    )
+
+
+def test_maintenance_environment_timeouts_reach_offline_controller(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAINTENANCE_OFFLINE_OPERATION_TIMEOUT_SECONDS", "0.01")
+    monkeypatch.setenv("MAINTENANCE_OFFLINE_TOTAL_TIMEOUT_SECONDS", "0.02")
+    runner = OfflineMaintenance(
+        FakeAdapter(),
+        journal_path=tmp_path / "journal.jsonl",
+        lock_path=tmp_path / "operator.lock",
+    )
+    assert runner.settings.operation_timeout_seconds == 0.01
+    assert runner.settings.total_timeout_seconds == 0.02

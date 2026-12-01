@@ -17,6 +17,8 @@ class MaintenanceSettings(BaseSettings):
     batch_size: PositiveInt = 100
     poll_interval_seconds: PositiveFiniteFloat = 60.0
     operation_timeout_seconds: PositiveFiniteFloat = 30.0
+    offline_operation_timeout_seconds: PositiveFiniteFloat = 30.0
+    offline_total_timeout_seconds: PositiveFiniteFloat = 900.0
 
     model_config = SettingsConfigDict(env_prefix="MAINTENANCE_", extra="ignore")
 
@@ -24,6 +26,8 @@ class MaintenanceSettings(BaseSettings):
         "batch_size",
         "poll_interval_seconds",
         "operation_timeout_seconds",
+        "offline_operation_timeout_seconds",
+        "offline_total_timeout_seconds",
         mode="before",
     )
     @classmethod
