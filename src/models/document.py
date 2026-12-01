@@ -16,6 +16,23 @@ class DocumentStatus(str, Enum):
     FAILED = "failed"
 
 
+class ProcessingCycleHistoryEntry(BaseModel):
+    """Compact, append-only audit snapshot of one finished processing cycle."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    processing_cycle_id: Optional[str] = None
+    status: Optional[str] = None
+    processing_cycle_started_at: Optional[datetime] = None
+    attempt_count: Optional[int] = None
+    last_attempt_at: Optional[datetime] = None
+    last_error: Optional[str] = None
+    completed_at: Optional[datetime] = None
+    failed_at: Optional[datetime] = None
+    correlation_id: Optional[str] = None
+    processing_correlation_id: Optional[str] = None
+
+
 class DocumentModel(BaseModel):
     """Modelo de persistencia para MongoDB con alias de campo y configuración ORM."""
 
@@ -53,6 +70,10 @@ class DocumentModel(BaseModel):
     fencing_token: Optional[str] = None
     processing_cycle_id: Optional[str] = None
     processing_cycle_started_at: Optional[datetime] = None
+    # Missing in legacy BSON documents; the empty default is read compatibility.
+    processing_cycle_history: list[ProcessingCycleHistoryEntry] = Field(
+        default_factory=list
+    )
     attempt_count: int = 0
     last_attempt_at: Optional[datetime] = None
     last_error: Optional[str] = None
