@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import io
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -265,6 +266,52 @@ async def test_processor_exception_cleans_correlation_context(monkeypatch):
             ms2_client=ms2,
         )
     assert get_correlation_id() is None
+
+
+@pytest.mark.asyncio
+async def test_worker_exception_is_safe_for_logging_after_context_cleanup(monkeypatch):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    correlation_id = "worker-private-correlation"
+    document = _document(correlation_id=correlation_id)
+    repository, gridfs, ms2 = _dependencies()
+    ms2.extract.side_effect = RuntimeError(
+        f"safe worker diagnostic correlation={correlation_id}"
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        await _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    assert get_correlation_id() is None
+
+    # Model the worker's outer error reporter, which runs after the processor
+    # has reset its ContextVar and may log the re-raised exception traceback.
+    stream = io.StringIO()
+    logger = logging.getLogger("src.worker.outer_error_probe")
+    previous_level, previous_propagate = logger.level, logger.propagate
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(JsonFormatter("pdf-worker"))
+    logger.setLevel(logging.ERROR)
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        error = raised.value
+        logger.error(
+            "worker task failed",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        output = stream.getvalue()
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+        logger.setLevel(previous_level)
+        logger.propagate = previous_propagate
+    assert correlation_id not in output
 
 
 @pytest.mark.asyncio

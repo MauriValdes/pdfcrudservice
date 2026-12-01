@@ -27,6 +27,7 @@ from src.core.request_correlation import (
     get_correlation_id,
     is_valid_correlation_id,
     reset_correlation_id,
+    sanitize_exception_for_outer_logging,
     set_correlation_id,
 )
 from src.database.mongodb import is_recoverable_mongo_error
@@ -187,6 +188,7 @@ async def process_claimed_document(
                 "error_code": type(error).__name__,
             },
         )
+        sanitize_exception_for_outer_logging(error)
         raise
     else:
         result_event = (

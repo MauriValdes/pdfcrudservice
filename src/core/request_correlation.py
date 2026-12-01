@@ -14,6 +14,29 @@ _CORRELATION_ID = ContextVar("ms3_correlation_id", default=None)
 _REJECTED_HEADER_VALUES = ContextVar("ms3_rejected_correlation_headers", default=())
 _VALID_CORRELATION_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z", re.ASCII)
 _logger = logging.getLogger(__name__)
+_TRUSTED_LOG_FIELDS = frozenset(
+    {
+        "timestamp",
+        "level",
+        "service",
+        "logger",
+        "event",
+        "correlation_id_hash",
+        "correlation_reason",
+        "correlation_source",
+        "document_id",
+        "processing_cycle_id",
+        "worker_id",
+        "maintenance_run_id",
+        "operation_id",
+        "http_method",
+        "http_route",
+        "http_status",
+        "outcome",
+        "duration_ms",
+        "error_code",
+    }
+)
 
 
 def is_valid_correlation_id(value: object) -> bool:
@@ -56,28 +79,78 @@ def reset_rejected_header_values(token: Token) -> None:
     _REJECTED_HEADER_VALUES.reset(token)
 
 
-def redact_request_values(value):
-    """Scrub active and rejected correlation values from JSON log payloads."""
-    if isinstance(value, str):
-        correlation_id = get_correlation_id()
-        if correlation_id:
+def _redact_text(value: str, *, exact: bool = False) -> str:
+    correlation_id = get_correlation_id()
+    if correlation_id:
+        if exact:
+            value = value.replace(correlation_id, "[CORRELATION REDACTED]")
+        else:
             pattern = re.compile(
                 rf"(?<![A-Za-z0-9._:-]){re.escape(correlation_id)}"
                 rf"(?![A-Za-z0-9._:-])"
             )
             value = pattern.sub("[CORRELATION REDACTED]", value)
-        for rejected in _REJECTED_HEADER_VALUES.get():
-            if rejected:
-                value = value.replace(rejected, "[HEADER REDACTED]")
+    for rejected in _REJECTED_HEADER_VALUES.get():
+        if not rejected:
+            continue
+        if exact:
+            value = value.replace(rejected, "[HEADER REDACTED]")
+        else:
+            pattern = re.compile(
+                rf"(?<![A-Za-z0-9._:-]){re.escape(rejected)}"
+                rf"(?![A-Za-z0-9._:-])"
+            )
+            value = pattern.sub("[HEADER REDACTED]", value)
+    return value
+
+
+def redact_request_values(value, *, field_name: str | None = None, exact: bool = False):
+    """Scrub active and rejected correlation values from JSON log payloads."""
+    if field_name in _TRUSTED_LOG_FIELDS:
         return value
+    exact = exact or field_name in {"exception", "stack"}
+    if isinstance(value, str):
+        return _redact_text(value, exact=exact)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _redact_text(bytes(value).decode("latin-1"), exact=exact)
     if isinstance(value, Mapping):
         return {
-            key: redact_request_values(item)
+            key: redact_request_values(
+                item,
+                field_name=key if isinstance(key, str) else None,
+                exact=exact,
+            )
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [redact_request_values(item) for item in value]
+        return [redact_request_values(item, exact=exact) for item in value]
     return value
+
+
+def sanitize_exception_for_outer_logging(error: BaseException) -> None:
+    """Remove active correlation values from exception chains before rethrow."""
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        try:
+            current.args = tuple(
+                redact_request_values(argument, exact=True)
+                for argument in current.args
+            )
+        except (AttributeError, TypeError):
+            pass
+        notes = getattr(current, "__notes__", None)
+        if notes:
+            current.__notes__ = [_redact_text(note, exact=True) for note in notes]
+        pending.extend(
+            chained
+            for chained in (current.__cause__, current.__context__)
+            if chained is not None
+        )
 
 
 def correlation_id_hash(value: str | None = None) -> str | None:
@@ -149,8 +222,9 @@ class CorrelationContextMiddleware:
                 )
             try:
                 await self.app(scope, receive, send_with_correlation)
-            except Exception:
+            except Exception as error:
                 if response_started:
+                    sanitize_exception_for_outer_logging(error)
                     raise
                 _logger.exception(
                     "Unhandled MS3 request exception",

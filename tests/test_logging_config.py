@@ -616,6 +616,37 @@ def test_excepcion_json_redacta_correlacion_y_headers_rechazados(
     ).hexdigest()
 
 
+@pytest.mark.parametrize(
+    "correlation_id", ["A", "a", "0", ".", "_", ":", "-", "reception"]
+)
+def test_hash_claves_y_metadatos_confiables_no_se_redactan(
+    clean_env, capsys, correlation_id
+):
+    configure_logging(SERVICE_NAME)
+    token = set_correlation_id(correlation_id)
+    try:
+        logging.getLogger("src.worker.document_processor").info(
+            "Document processing started",
+            extra={
+                "event": "document.processing.started",
+                "correlation_id_hash": hashlib.sha256(
+                    correlation_id.encode("ascii")
+                ).hexdigest(),
+                "correlation_source": "reception",
+            },
+        )
+    finally:
+        reset_correlation_id(token)
+
+    record = emitted(capsys.readouterr().out)[0]
+    assert record["correlation_id_hash"] == hashlib.sha256(
+        correlation_id.encode("ascii")
+    ).hexdigest()
+    assert record["event"] == "document.processing.started"
+    assert record["correlation_source"] == "reception"
+    assert "correlation_id_hash" in record
+
+
 def test_middleware_exception_json_redacts_effective_and_rejected_header_values(
     clean_env, capsys
 ):
@@ -662,6 +693,56 @@ def test_middleware_exception_json_redacts_effective_and_rejected_header_values(
     assert record["correlation_id_hash"] == hashlib.sha256(
         effective_id.encode("ascii")
     ).hexdigest()
+
+
+def test_api_exception_after_response_start_is_safe_outside_context(clean_env, capsys):
+    import asyncio
+
+    configure_logging(SERVICE_NAME)
+    rejected_values = (b"api-rejected-alpha", b"api-rejected-beta")
+    messages = []
+
+    async def app(scope, receive, send):
+        effective = get_correlation_id()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        raise RuntimeError(
+            f"API exception correlation={effective}; "
+            f"rejected={rejected_values[0].decode()}|{rejected_values[1].decode()}"
+        )
+
+    async def send(message):
+        messages.append(message)
+
+    error = None
+    try:
+        asyncio.run(
+            CorrelationContextMiddleware(app)(
+                {
+                    "type": "http",
+                    "path": "/streaming-api",
+                    "method": "GET",
+                    "headers": [
+                        (b"x-correlation-id", rejected_values[0]),
+                        (b"x-correlation-id", rejected_values[1]),
+                    ],
+                },
+                None,
+                send,
+            )
+        )
+    except RuntimeError as caught:
+        error = caught
+    assert isinstance(error, RuntimeError)
+    assert get_correlation_id() is None
+
+    # Represent the outer ASGI server's exception logger, after middleware exit.
+    logging.getLogger("uvicorn.error").error(
+        "ASGI application failed", exc_info=(type(error), error, error.__traceback__)
+    )
+    output = capsys.readouterr().err
+    effective_id = dict(messages[0]["headers"])[b"X-Correlation-ID"].decode()
+    assert effective_id not in output
+    assert all(value.decode() not in output for value in rejected_values)
 
 
 def test_excepcion_con_causa_explicita_incluye_la_cadena_completa(clean_env, capsys):
