@@ -117,6 +117,8 @@ class DocumentRepository:
         )
         if document.correlation_id is None:
             document_data_for_insert.pop("correlation_id", None)
+        if document.processing_correlation_id is None:
+            document_data_for_insert.pop("processing_correlation_id", None)
 
         try:
             result = await self.collection.insert_one(document_data_for_insert)
@@ -343,7 +345,10 @@ class DocumentRepository:
         )
         result = None
         try:
-            result = await self.collection.insert_one(doc_orm.model_dump(by_alias=True, exclude={"id"}))
+            document_data = doc_orm.model_dump(by_alias=True, exclude={"id"})
+            if doc_orm.processing_correlation_id is None:
+                document_data.pop("processing_correlation_id", None)
+            result = await self.collection.insert_one(document_data)
         except _UNAVAILABLE_ERRORS as e:
             raise DatabaseUnavailableError() from e
         return str(result.inserted_id)

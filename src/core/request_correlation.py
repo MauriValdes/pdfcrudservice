@@ -16,6 +16,11 @@ _VALID_CORRELATION_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z", re.ASCII)
 _logger = logging.getLogger(__name__)
 
 
+def is_valid_correlation_id(value: object) -> bool:
+    """Return whether a value follows the approved opaque correlation grammar."""
+    return isinstance(value, str) and _VALID_CORRELATION_ID.fullmatch(value) is not None
+
+
 def get_correlation_id() -> str | None:
     return _CORRELATION_ID.get()
 
@@ -92,7 +97,7 @@ def resolve_correlation_id(values: list[bytes] | tuple[bytes, ...]) -> tuple[str
         value = values[0].decode("ascii").strip(" \t")
     except UnicodeDecodeError:
         return str(uuid.uuid4()), "invalid"
-    if not _VALID_CORRELATION_ID.fullmatch(value):
+    if not is_valid_correlation_id(value):
         return str(uuid.uuid4()), "invalid"
     return value, None
 

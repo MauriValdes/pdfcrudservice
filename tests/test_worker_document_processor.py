@@ -1,11 +1,14 @@
 """RED tests for basic processing of one already-claimed document."""
 
 import asyncio
+import hashlib
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 from bson import ObjectId
@@ -22,6 +25,8 @@ from pymongo.errors import (
 )
 
 from src.core.exceptions import DatabaseUnavailableError
+from src.core.logging_config import JsonFormatter
+from src.core.request_correlation import get_correlation_id
 from src.models.document import DocumentModel, DocumentStatus
 from src.worker.exceptions import ProcessingLeaseLostError
 from src.worker.circuit_breaker import (
@@ -61,6 +66,225 @@ def _load_processor():
     from src.worker import document_processor
 
     return document_processor
+
+
+def test_processing_correlation_is_original_or_deterministic_legacy_uuid5():
+    from src.worker.document_processor import resolve_processing_correlation
+
+    document_id = str(ObjectId())
+    cycle_id = str(uuid4())
+    derived = str(
+        uuid5(NAMESPACE_URL, f"pdf-processing:{document_id}:{cycle_id}")
+    )
+    assert resolve_processing_correlation(
+        document_id, cycle_id, "reception-original"
+    ) == ("reception-original", "reception")
+    assert resolve_processing_correlation(
+        document_id,
+        cycle_id,
+        "reception-original",
+        "already-resolved-processing-id",
+    ) == ("already-resolved-processing-id", "reception")
+    transient = _document(
+        correlation_id="reception-original",
+        processing_correlation_id="transient-processing-id",
+    )
+    assert transient.processing_correlation_id == "transient-processing-id"
+    assert transient.model_dump()["processing_correlation_id"] == (
+        "transient-processing-id"
+    )
+    assert resolve_processing_correlation(document_id, cycle_id, None) == (
+        derived,
+        "legacy_processing",
+    )
+    assert transient.processing_correlation_id == "transient-processing-id"
+
+
+@pytest.mark.parametrize(
+    ("document_id", "cycle_id", "correlation_id", "processing_correlation_id"),
+    [
+        ("not-an-object-id", str(uuid4()), None, None),
+        (str(ObjectId()).upper(), str(uuid4()), None, None),
+        (str(ObjectId()), "not-a-uuid", None, None),
+        (str(ObjectId()), str(uuid4()).upper(), None, None),
+        (str(ObjectId()), str(uuid4()), "contains space", None),
+        (str(ObjectId()), str(uuid4()), None, "contains\t tab"),
+        (str(ObjectId()), str(uuid4()), "é", None),
+    ],
+)
+def test_invalid_durable_correlation_or_noncanonical_ids_are_rejected(
+    document_id, cycle_id, correlation_id, processing_correlation_id
+):
+    from src.worker.document_processor import resolve_processing_correlation
+
+    with pytest.raises(ValueError):
+        resolve_processing_correlation(
+            document_id,
+            cycle_id,
+            correlation_id,
+            processing_correlation_id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_processor_sets_and_cleans_per_document_correlation(monkeypatch):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document(correlation_id="durable-reception")
+    repository, gridfs, ms2 = _dependencies()
+    seen = []
+
+    async def extract(*args, **kwargs):
+        seen.append(get_correlation_id())
+        return SimpleNamespace(content="text", page_count=1)
+
+    ms2.extract.side_effect = extract
+    assert get_correlation_id() is None
+    await _process(
+        processor,
+        document,
+        processing_repository=repository,
+        gridfs_repository=gridfs,
+        ms2_client=ms2,
+    )
+    assert seen == ["durable-reception"]
+    assert get_correlation_id() is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_documents_keep_context_isolated_and_emit_safe_cycle_events(
+    monkeypatch, caplog
+):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    caplog.set_level(logging.INFO)
+    docs = [
+        _document(
+            correlation_id=f"durable-{index}",
+            processing_cycle_id=str(uuid4()),
+            worker_id=f"worker-{index}",
+        )
+        for index in range(2)
+    ]
+    dependencies = [_dependencies(), _dependencies()]
+    observed = []
+
+    async def extract_for(index):
+        async def extract(*_args, **_kwargs):
+            await asyncio.sleep(0)
+            observed.append((index, get_correlation_id()))
+            return SimpleNamespace(content="text", page_count=1)
+
+        dependencies[index][2].extract.side_effect = extract
+
+    await asyncio.gather(extract_for(0), extract_for(1))
+    await asyncio.gather(
+        *(
+            _process(
+                processor,
+                doc,
+                processing_repository=deps[0],
+                gridfs_repository=deps[1],
+                ms2_client=deps[2],
+            )
+            for doc, deps in zip(docs, dependencies)
+        )
+    )
+    assert sorted(observed) == [(0, "durable-0"), (1, "durable-1")]
+    assert get_correlation_id() is None
+    started = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "document.processing.started"
+    ]
+    assert len(started) == 2
+    for record, doc in zip(
+        sorted(started, key=lambda item: item.document_id),
+        sorted(docs, key=lambda item: item.id),
+    ):
+        assert record.correlation_id_hash == hashlib.sha256(
+            doc.correlation_id.encode()
+        ).hexdigest()
+        assert record.correlation_source == "reception"
+        assert record.processing_cycle_id == doc.processing_cycle_id
+        assert record.worker_id == doc.worker_id
+        assert doc.correlation_id not in record.getMessage()
+        json_record = JsonFormatter("pdf-worker").format(record)
+        payload = json.loads(json_record)
+        assert payload["event"] == "document.processing.started"
+        assert payload["correlation_id_hash"] == hashlib.sha256(
+            doc.correlation_id.encode()
+        ).hexdigest()
+        assert doc.correlation_id not in json_record
+
+
+@pytest.mark.asyncio
+async def test_legacy_uuid5_remains_stable_across_worker_reclaim_and_retry_cycle():
+    from src.worker.document_processor import resolve_processing_correlation
+
+    document_id = str(ObjectId())
+    stable_cycle = str(uuid4())
+    first_claim = _document(
+        _id=document_id,
+        processing_cycle_id=stable_cycle,
+        worker_id="worker-before-restart",
+    )
+    recovered_claim = first_claim.model_copy(
+        update={"worker_id": "worker-after-restart", "fencing_token": str(uuid4())}
+    )
+    first = resolve_processing_correlation(
+        first_claim.id, first_claim.processing_cycle_id, first_claim.correlation_id
+    )
+    recovered = resolve_processing_correlation(
+        recovered_claim.id,
+        recovered_claim.processing_cycle_id,
+        recovered_claim.correlation_id,
+    )
+    next_cycle = resolve_processing_correlation(
+        document_id, str(uuid4()), None
+    )
+    assert first == recovered
+    assert first[0] != next_cycle[0]
+    assert first[1] == next_cycle[1] == "legacy_processing"
+
+
+@pytest.mark.asyncio
+async def test_processor_exception_cleans_correlation_context(monkeypatch):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document(correlation_id="durable-before-error")
+    repository, gridfs, ms2 = _dependencies()
+    ms2.extract.side_effect = RuntimeError("safe error")
+
+    with pytest.raises(RuntimeError, match="safe error"):
+        await _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    assert get_correlation_id() is None
+
+
+@pytest.mark.asyncio
+async def test_processor_cancellation_cleans_correlation_context(monkeypatch):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document(correlation_id="durable-before-cancel")
+    repository, gridfs, ms2 = _dependencies()
+    ms2.extract.side_effect = asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    assert get_correlation_id() is None
+
 
 
 def _process(processor, document, **dependencies):

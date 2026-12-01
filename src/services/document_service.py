@@ -528,8 +528,11 @@ class DocumentService:
 
         # Guardar en MongoDB
         try:
+            document_data = doc_orm.model_dump(by_alias=True, exclude={"id"})
+            if doc_orm.processing_correlation_id is None:
+                document_data.pop("processing_correlation_id", None)
             result = await self.repository.collection.insert_one(
-                doc_orm.model_dump(by_alias=True, exclude={"id"})
+                document_data
             )
         except DuplicateKeyError:
             raise ValueError("El documento ya existe")

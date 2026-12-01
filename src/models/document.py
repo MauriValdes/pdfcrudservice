@@ -37,6 +37,8 @@ class DocumentModel(BaseModel):
     updated_at: datetime = Field(default_factory=datetime.now)
     # Original HTTP reception correlation; absent on historical documents.
     correlation_id: Optional[str] = None
+    # Durable processing correlation for per-cycle transitions when assigned.
+    processing_correlation_id: Optional[str] = None
 
     # Campos internos para reservas de carga en curso (no se exponen en la API).
     file_id: Optional[ObjectId] = None
