@@ -754,9 +754,7 @@ class OfflineReconciler:
         return ActionResult(candidate.candidate_id, action, "rejected", "unsupported action")
 
     async def _journal_intent(self, candidate, action, operation):
-        self.journal.append(
-            self.run_id,
-            Phase.RECONCILE,
+        await self._append_journal(
             "candidate_action_intent",
             candidate_id=candidate.candidate_id,
             candidate_hash=candidate.identity_hash,
@@ -765,15 +763,27 @@ class OfflineReconciler:
             operation=operation,
         )
 
+    async def _append_journal(self, event: str, **fields) -> None:
+        try:
+            self.journal.append(
+                self.run_id, Phase.RECONCILE, event, **fields
+            )
+        except BaseException:
+            await self._revoke_window("reconciliation journal failure")
+            raise
+
+    async def _revoke_window(self, reason: str) -> None:
+        revoke = getattr(self.window, "revoke", None)
+        if callable(revoke):
+            await revoke(reason)
+
     async def _assert_window(self, candidate, operation):
         await self.window.assert_active()
         await self.window.revalidate(candidate, operation)
         await self.window.assert_active()
 
     async def _record_outcome(self, candidate, action, outcome, reason):
-        self.journal.append(
-            self.run_id,
-            Phase.RECONCILE,
+        await self._append_journal(
             "candidate_action_result",
             candidate_id=candidate.candidate_id,
             candidate_hash=candidate.identity_hash,
@@ -781,14 +791,14 @@ class OfflineReconciler:
             outcome=outcome,
             reason=reason,
         )
+        if "ambiguous" in outcome.lower():
+            await self._revoke_window("ambiguous reconciliation action result")
         return ActionResult(candidate.candidate_id, action, outcome, reason)
 
     async def _record_operation_result(
         self, candidate, action, operation, outcome, reason
     ):
-        self.journal.append(
-            self.run_id,
-            Phase.RECONCILE,
+        await self._append_journal(
             "candidate_operation_result",
             candidate_id=candidate.candidate_id,
             candidate_hash=candidate.identity_hash,
@@ -797,6 +807,8 @@ class OfflineReconciler:
             outcome=outcome,
             reason=reason,
         )
+        if "ambiguous" in outcome.lower():
+            await self._revoke_window("ambiguous reconciliation operation result")
 
     async def _associate(self, candidate, lease_until):
         current = await self.documents.find_one(

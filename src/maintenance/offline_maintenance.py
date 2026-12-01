@@ -56,6 +56,9 @@ class OfflineAdapter(Protocol):
     async def probe_offline_allowed(self) -> Evidence: ...
     async def probe_writer_denied(self) -> Evidence: ...
     async def inspect_connections(self) -> Evidence: ...
+    async def validate_window(
+        self, *, operation: str, candidate_id: str | None = None
+    ) -> Evidence: ...
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,7 @@ class OfflineResult:
     phase: Phase
     safe_to_mutate: bool
     reason: str
+    window: OfflineWindow | None = None
 
 
 class ProtocolError(RuntimeError):
@@ -98,6 +102,152 @@ class ProtocolError(RuntimeError):
 
 class JournalCorrupt(ProtocolError):
     pass
+
+
+class OfflineWindow:
+    """Ephemeral authorization capability bound to lock, journal, and Docker state."""
+
+    _ACTIONS = {
+        "acquire_upload_ownership",
+        "finalize_upload",
+        "delete_partial",
+        "delete_completed_original",
+        "confirm_original_cleanup",
+    }
+
+    def __init__(
+        self,
+        adapter: OfflineAdapter,
+        lock: FileOperatorLock,
+        journal: DurableJournal,
+        *,
+        run_id: str,
+        expires_at: float,
+    ):
+        self._adapter = adapter
+        self._lock = lock
+        self._journal = journal
+        self._run_id = run_id
+        self._expires_at = expires_at
+        self._revoked = False
+
+    async def assert_active(self) -> None:
+        try:
+            self._assert_local_active()
+            self._lock.assert_owned()
+            self._assert_journal_healthy()
+            evidence = await self._adapter.validate_window(operation="assert_active")
+            OfflineMaintenance._require_window_evidence(evidence, "assert_active")
+            self._assert_local_active()
+            self._lock.assert_owned()
+            self._assert_journal_healthy()
+        except BaseException as error:
+            await self._revoke(f"active-window validation failed: {type(error).__name__}")
+            if isinstance(error, TimeoutError):
+                raise
+            raise ProtocolError("offline window authorization was revoked") from error
+
+    async def revalidate(self, candidate, operation: str) -> None:
+        try:
+            self._assert_local_active()
+        except BaseException as error:
+            await self._revoke(f"window lease validation failed: {type(error).__name__}")
+            raise
+        if operation not in self._ACTIONS:
+            await self._revoke("unsupported mutation operation")
+            raise ProtocolError("offline window operation is not allowlisted")
+        candidate_id = getattr(candidate, "candidate_id", None)
+        if not isinstance(candidate_id, str) or not candidate_id:
+            await self._revoke("candidate identity is unavailable")
+            raise ProtocolError("offline window requires an identified candidate")
+        try:
+            self._lock.assert_owned()
+            self._assert_journal_healthy()
+            evidence = await self._adapter.validate_window(
+                operation=operation, candidate_id=candidate_id
+            )
+            OfflineMaintenance._require_window_evidence(evidence, operation)
+            self._assert_local_active()
+            self._lock.assert_owned()
+            self._assert_journal_healthy()
+        except BaseException as error:
+            await self._revoke(f"action revalidation failed: {type(error).__name__}")
+            raise ProtocolError("offline window authorization was revoked") from error
+
+    async def close(self) -> None:
+        if self._revoked:
+            return
+        try:
+            self._assert_local_active()
+            self._lock.assert_owned()
+            self._assert_journal_healthy()
+            self._journal.append(
+                self._run_id, Phase.RECONCILE, "offline_window_closed"
+            )
+            self._lock.release()
+        except BaseException as error:
+            await self._revoke(f"window close failed: {type(error).__name__}")
+            raise ProtocolError("offline window close failed closed") from error
+        self._revoked = True
+
+    async def revoke(self, reason: str = "explicit revocation") -> None:
+        """Revoke the capability after an ambiguous action or journal failure."""
+        await self._revoke(reason)
+
+    def _assert_local_active(self) -> None:
+        if self._revoked:
+            raise ProtocolError("offline window is revoked")
+        if time.monotonic() >= self._expires_at:
+            raise TimeoutError("offline window lease expired")
+
+    def _assert_journal_healthy(self) -> None:
+        if self._journal._failed:
+            raise ProtocolError("offline window journal is poisoned")
+        records = read_journal(self._journal.path)
+        window_records = [
+            record for record in records
+            if record.get("run_id") == self._run_id
+            and record.get("event") in {
+                "offline_window_opened", "offline_window_closed", "offline_window_revoked"
+            }
+        ]
+        if not window_records or window_records[-1]["event"] != "offline_window_opened":
+            raise ProtocolError("offline window journal authorization is absent or revoked")
+        opened_sequence = window_records[0]["sequence"]
+        if any(
+            record.get("sequence", -1) > opened_sequence
+            and record.get("event") in {
+                "candidate_action_result", "candidate_operation_result"
+            }
+            and "ambiguous" in str(record.get("outcome", "")).lower()
+            for record in records
+        ):
+            raise ProtocolError("offline reconciliation recorded an ambiguous result")
+
+    async def _revoke(self, reason: str) -> None:
+        if self._revoked:
+            return
+        self._revoked = True
+        try:
+            self._lock.assert_owned()
+            if not self._journal._failed:
+                self._journal.append(
+                    self._run_id,
+                    Phase.RECONCILE,
+                    "offline_window_revoked",
+                    reason=reason,
+                )
+            self._lock.retain_for_recovery()
+        except BaseException:
+            # A failed journal or changed lock must never leave the capability live.
+            self._lock.retain_for_recovery()
+
+    async def __aenter__(self):
+        await self.assert_active()
+        return self
+
+    async def __aexit__(self, *_exc):
+        await self.close()
 
 
 class FileOperatorLock:
@@ -348,6 +498,7 @@ class OfflineMaintenance:
         deadline = time.monotonic() + self.settings.total_timeout_seconds
         evidence: list[Evidence] = []
         self._retain_lock = False
+        window: OfflineWindow | None = None
         try:
             lock.acquire()
             journal = DurableJournal(self.journal_path)
@@ -383,7 +534,11 @@ class OfflineMaintenance:
                     "control_restarts", phase, deadline, journal, run_id, lock=lock
                 )
             )
-            journal.append(run_id, phase, "phase_completed")
+            try:
+                journal.append(run_id, phase, "phase_completed")
+            except BaseException:
+                self._retain_lock = True
+                raise
 
             phase = Phase.WRITERS_DRAINED
             evidence.append(
@@ -391,7 +546,11 @@ class OfflineMaintenance:
                     "drain_writers", phase, deadline, journal, run_id, lock=lock
                 )
             )
-            journal.append(run_id, phase, "phase_completed")
+            try:
+                journal.append(run_id, phase, "phase_completed")
+            except BaseException:
+                self._retain_lock = True
+                raise
 
             phase = Phase.MONGO_RECOVERED
             evidence.append(
@@ -404,7 +563,11 @@ class OfflineMaintenance:
                     "wait_mongo_ready", phase, deadline, journal, run_id, lock=lock
                 )
             )
-            journal.append(run_id, phase, "phase_completed")
+            try:
+                journal.append(run_id, phase, "phase_completed")
+            except BaseException:
+                self._retain_lock = True
+                raise
 
             # Probes and a final connection census are mandatory; Mongo
             # currentOp/sessions alone are never used as isolation evidence.
@@ -422,14 +585,44 @@ class OfflineMaintenance:
                     raise ProtocolError("unexpected writer connection observed")
                 evidence.append(result)
 
-            # There is intentionally no production-gate switch or authorization
-            # result in this unit. 6.9.1 must be integrated and validated first.
-            safe = False
-            reason = "6.9.1 not integrated; remain read-only"
-            phase = Phase.ABORTED
-            journal.append(
-                run_id, phase, "gate_denied", reason=reason, safe_to_mutate=False
-            )
+            if any(item.simulated for item in evidence):
+                phase = Phase.ABORTED
+                reason = "simulated evidence cannot authorize an offline window"
+                try:
+                    journal.append(
+                        run_id, phase, "gate_denied", reason=reason, safe_to_mutate=False
+                    )
+                except BaseException:
+                    self._retain_lock = True
+                    raise
+            else:
+                try:
+                    final = await self._call(
+                        "validate_window", deadline, operation="open"
+                    )
+                    self._require_window_evidence(final, "open")
+                except BaseException:
+                    self._retain_lock = True
+                    raise
+                try:
+                    journal.append(
+                        run_id,
+                        Phase.RECONCILE,
+                        "offline_window_opened",
+                        expires_after_seconds=self.settings.total_timeout_seconds,
+                    )
+                except BaseException:
+                    self._retain_lock = True
+                    raise
+                window = OfflineWindow(
+                    self.adapter,
+                    lock,
+                    journal,
+                    run_id=run_id,
+                    expires_at=time.monotonic() + self.settings.total_timeout_seconds,
+                )
+                phase = Phase.RECONCILE
+                reason = "exclusive offline window active"
         except BaseException as error:
             safe = False
             phase = Phase.ABORTED
@@ -455,14 +648,14 @@ class OfflineMaintenance:
                     safe = False
                     phase = Phase.ABORTED
                     reason = "aborted closed: recovery lock marker could not be persisted"
-            else:
+            elif window is None:
                 try:
                     lock.release()
                 except BaseException:
                     safe = False
                     phase = Phase.ABORTED
                     reason = "aborted closed: operator lock release/ownership failed"
-        return OfflineResult(run_id, phase, safe, reason)
+        return OfflineResult(run_id, phase, safe, reason, window)
 
     async def _step(
         self, method, phase, deadline, journal, run_id, *, lock, call_kwargs=None
@@ -503,15 +696,34 @@ class OfflineMaintenance:
                 )
             except BaseException:
                 pass
+            if method != "validate_preconditions" and (
+                isinstance(
+                    error,
+                    (
+                        asyncio.CancelledError,
+                        TimeoutError,
+                        KeyboardInterrupt,
+                        SystemExit,
+                    ),
+                )
+                or "Ambiguous" in type(error).__name__
+            ):
+                # A Docker request can have committed even when its Python task
+                # terminates with an exception or an ambiguous transport result.
+                self._retain_lock = True
             raise
-        journal.append(
-            run_id,
-            phase,
-            "operation_completed",
-            operation=method,
-            verified=result.verified,
-            simulated=result.simulated,
-        )
+        try:
+            journal.append(
+                run_id,
+                phase,
+                "operation_completed",
+                operation=method,
+                verified=result.verified,
+                simulated=result.simulated,
+            )
+        except BaseException:
+            self._retain_lock = True
+            raise
         return result
 
     @staticmethod
@@ -536,8 +748,19 @@ class OfflineMaintenance:
             "recover_mongo": ("journal_recovered", "same_volume", "writers_absent"),
             "wait_mongo_ready": ("mongo_ready",),
             "probe_offline_allowed": ("connection_allowed",),
-            "probe_writer_denied": ("connection_denied",),
+            "probe_writer_denied": (
+                "connection_denied",
+                "stopped_writer_endpoints_absent",
+            ),
             "inspect_connections": ("unexpected_connections",),
+            "validate_window": (
+                "window_valid",
+                "resource_identities_valid",
+                "topology_valid",
+                "mongo_ip_current",
+                "writers_absent",
+                "restart_policies_disabled",
+            ),
         }
         if expected_operation not in required_details:
             raise ProtocolError(f"unknown evidence operation: {expected_operation}")
@@ -575,6 +798,7 @@ class OfflineMaintenance:
             "probe_offline_allowed",
             "probe_writer_denied",
             "inspect_connections",
+            "validate_window",
         }:
             raise ProtocolError(f"unknown offline operation: {method}")
         remaining = deadline - time.monotonic()
@@ -592,8 +816,9 @@ class OfflineMaintenance:
             if task not in done or time.monotonic() >= call_deadline:
                 task.cancel()
                 await asyncio.sleep(0)
-                if not task.done():
-                    self._retain_lock = True
+                # Even an already-finished task may have committed an external
+                # Docker mutation before its result was observed.
+                self._retain_lock = True
                 task.add_done_callback(_consume_task_result)
                 raise TimeoutError(f"offline operation timed out: {method}")
             result = task.result()
@@ -607,6 +832,27 @@ class OfflineMaintenance:
         if not isinstance(result, Evidence):
             raise ProtocolError(f"{method} returned no typed evidence")
         return result
+
+    @staticmethod
+    def _require_window_evidence(evidence: Evidence, operation: str) -> None:
+        if (
+            not isinstance(evidence, Evidence)
+            or evidence.operation != "validate_window"
+            or evidence.verified is not True
+            or evidence.simulated is not False
+            or evidence.details.get("operation") != operation
+        ):
+            raise ProtocolError("offline window revalidation evidence is invalid")
+        required = (
+            "window_valid",
+            "resource_identities_valid",
+            "topology_valid",
+            "mongo_ip_current",
+            "writers_absent",
+            "restart_policies_disabled",
+        )
+        if any(evidence.details.get(name) is not True for name in required):
+            raise ProtocolError("offline window revalidation failed closed")
 
     def _require_verified(self, evidence: Evidence, *, expected_operation: str):
         if not isinstance(evidence, Evidence):

@@ -46,7 +46,10 @@ class FakeAdapter:
             },
             "wait_mongo_ready": {"mongo_ready": True},
             "probe_offline_allowed": {"connection_allowed": True},
-            "probe_writer_denied": {"connection_denied": True},
+            "probe_writer_denied": {
+                "connection_denied": True,
+                "stopped_writer_endpoints_absent": True,
+            },
         }
         return Evidence(
             operation,
@@ -168,6 +171,26 @@ def test_failed_phase_aborts_closed_and_journals_failure(tmp_path):
     assert read_journal(tmp_path / "journal.jsonl")[-1]["phase"] == "aborted"
 
 
+def test_completed_ambiguous_adapter_failure_retains_lock_for_recovery(tmp_path):
+    class AmbiguousDockerOperation(RuntimeError):
+        pass
+
+    class AmbiguousAdapter(FakeAdapter):
+        async def drain_writers(self):
+            raise AmbiguousDockerOperation("external request outcome unknown")
+
+    result = asyncio.run(
+        OfflineMaintenance(
+            AmbiguousAdapter(),
+            journal_path=tmp_path / "journal.jsonl",
+            lock_path=tmp_path / "operator.lock",
+        ).run()
+    )
+    assert result.phase is Phase.ABORTED
+    with pytest.raises(ProtocolError, match="explicit recovery"):
+        FileOperatorLock(tmp_path / "operator.lock").acquire()
+
+
 @pytest.mark.parametrize(
     "operation",
     [
@@ -244,7 +267,7 @@ def test_total_window_timeout_fails_closed(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_controller_interruption_is_journaled_and_lock_released(tmp_path):
+async def test_controller_interruption_requires_explicit_lock_recovery(tmp_path):
     entered = asyncio.Event()
 
     class InterruptedAdapter(FakeAdapter):
@@ -266,8 +289,8 @@ async def test_controller_interruption_is_journaled_and_lock_released(tmp_path):
     assert read_journal(tmp_path / "journal.jsonl")[-1]["phase"] == "aborted"
     assert (tmp_path / "operator.lock").exists()
     next_operator = FileOperatorLock(tmp_path / "operator.lock")
-    next_operator.acquire()
-    next_operator.release()
+    with pytest.raises(ProtocolError, match="explicit recovery"):
+        next_operator.acquire()
 
 
 @pytest.mark.asyncio
