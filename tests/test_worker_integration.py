@@ -5,6 +5,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
+import os
 from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
@@ -161,9 +162,49 @@ def _verify_test_identity_and_role(uri: str) -> None:
             "db": MONGO_TEST_DATABASE,
         } in auth_info["authenticatedUsers"]
         assert auth_info["authenticatedUserRoles"] == [
-            {"role": "readWrite", "db": MONGO_TEST_DATABASE}
+            {"role": "pdfinfra_testing_v1", "db": MONGO_TEST_DATABASE}
         ]
+        effective_privileges = {
+            (entry["resource"].get("db"), entry["resource"].get("collection"), action)
+            for entry in auth_info["authenticatedUserPrivileges"]
+            for action in entry["actions"]
+        }
+        assert effective_privileges == {
+            (MONGO_TEST_DATABASE, "processed_pdfs", action)
+            for action in ("find", "insert", "update", "remove", "createIndex")
+        } | {
+            (MONGO_TEST_DATABASE, collection, action)
+            for collection in ("fs.files", "fs.chunks")
+            for action in ("find", "insert", "remove", "createIndex")
+        }
         assert client.write_concern.document == {"w": 1, "j": True}
+    finally:
+        client.close()
+
+
+def _inspect_test_indexes() -> set[str]:
+    uri = os.environ["MONGO_TEST_INSPECTOR_URL"]
+    parsed = urlsplit(uri)
+    assert unquote(parsed.path.lstrip("/").split("/", 1)[0]) == MONGO_TEST_DATABASE
+    assert unquote(parsed.username or "") == "pdf_ms3_test_inspector"
+    assert parse_qs(parsed.query).get("authSource", [None])[0] == MONGO_TEST_DATABASE
+    client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+    try:
+        info = client.admin.command(
+            {"connectionStatus": 1, "showPrivileges": True}
+        )["authInfo"]
+        assert info["authenticatedUserRoles"] == [
+            {"role": "stage6IndexInspection", "db": MONGO_TEST_DATABASE}
+        ]
+        privileges = {
+            (entry["resource"].get("db"), entry["resource"].get("collection"), action)
+            for entry in info["authenticatedUserPrivileges"]
+            for action in entry["actions"]
+        }
+        assert privileges == {
+            (MONGO_TEST_DATABASE, settings.mongo_collection, "listIndexes")
+        }
+        return set(client[MONGO_TEST_DATABASE][settings.mongo_collection].index_information())
     finally:
         client.close()
 
@@ -199,14 +240,13 @@ async def worker_integration_context():
             )
             == 0
         )
-        required_indexes = {
+        assert manager.indexes_ready is True
+        index_names = _inspect_test_indexes()
+        assert {
             "checksum_unique",
             "pending_jobs_idx",
             "expired_leases_idx",
-        }
-        assert required_indexes.issubset(
-            await collection.index_information()
-        )
+        }.issubset(index_names)
 
         initial_gridfs_counts = {
             name: await manager.db[name].count_documents({})
