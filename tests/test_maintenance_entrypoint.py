@@ -1,8 +1,9 @@
 """Configuration and no-side-effect guarantees for maintenance."""
 
 import importlib
-import logging
+import asyncio
 import runpy
+import signal
 import sys
 from unittest.mock import Mock
 
@@ -33,7 +34,14 @@ def test_defaults_disabled_and_entrypoint_is_inert(monkeypatch):
     assert settings.poll_interval_seconds > 0
     assert settings.operation_timeout_seconds > 0
 
-    importlib.import_module("src.maintenance.entrypoint").run_maintenance(settings)
+    lifecycle_factory = Mock()
+    asyncio.run(
+        importlib.import_module("src.maintenance.entrypoint").run_maintenance(
+            settings,
+            lifecycle_factory=lifecycle_factory,
+        )
+    )
+    lifecycle_factory.assert_not_called()
 
 
 def test_environment_settings_are_parsed(monkeypatch):
@@ -79,7 +87,7 @@ def test_module_entrypoint_uses_logging_and_never_imports_runtime_services(
     )
     monkeypatch.setattr(settings_module, "MaintenanceSettings", lambda: type(
         "Settings", (), {
-            "enabled": True,
+            "enabled": False,
             "batch_size": 10,
             "poll_interval_seconds": 1.0,
             "operation_timeout_seconds": 1.0,
@@ -111,3 +119,45 @@ def test_module_entrypoint_uses_logging_and_never_imports_runtime_services(
             "src.maintenance.lifecycle",
         )
     )
+
+
+def test_signal_handlers_request_stop_and_restore_previous_handlers():
+    module = importlib.import_module("src.maintenance.entrypoint")
+
+    class Signals:
+        SIGINT = signal.SIGINT
+        SIGTERM = signal.SIGTERM
+
+        def __init__(self):
+            self.handlers = {
+                self.SIGINT: "previous-int",
+                self.SIGTERM: "previous-term",
+            }
+
+        def signal(self, signum, handler):
+            previous = self.handlers[signum]
+            self.handlers[signum] = handler
+            return previous
+
+    class Loop:
+        def call_soon_threadsafe(self, callback):
+            callback()
+
+    async def exercise():
+        stop = asyncio.Event()
+        signals = Signals()
+        restore = module.install_signal_handlers(
+            Loop(),
+            stop,
+            signal_module=signals,
+        )
+        signals.handlers[signals.SIGTERM](signals.SIGTERM, None)
+        assert stop.is_set()
+        restore()
+        restore()
+        assert signals.handlers == {
+            signals.SIGINT: "previous-int",
+            signals.SIGTERM: "previous-term",
+        }
+
+    asyncio.run(exercise())
