@@ -86,6 +86,9 @@ class GridFS:
         self.stat_calls.append(file_id)
         return self.records.get(file_id)
 
+    async def find_upload_files(self, document_id, *, limit):
+        return []
+
 
 @pytest.mark.asyncio
 async def test_classifies_active_abandoned_and_inconsistent_without_mutations(caplog):
@@ -102,7 +105,7 @@ async def test_classifies_active_abandoned_and_inconsistent_without_mutations(ca
 
     assert [entry.classification for entry in result] == [
         CandidateClassification.ACTIVE,
-        CandidateClassification.POTENTIALLY_ABANDONED,
+        CandidateClassification.DEFERRED_OFFLINE,
         CandidateClassification.AMBIGUOUS,
     ]
     assert collection.mutations == 0

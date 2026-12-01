@@ -94,7 +94,7 @@ async def test_real_mongo_scan_classifies_candidates_and_preserves_documents():
         assert sorted(result.classification.value for result in results) == sorted(
             [
                 CandidateClassification.ACTIVE.value,
-                CandidateClassification.POTENTIALLY_ABANDONED.value,
+                CandidateClassification.DEFERRED_OFFLINE.value,
                 CandidateClassification.AMBIGUOUS.value,
             ]
         )

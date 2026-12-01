@@ -1,5 +1,6 @@
 """Adaptador de acceso a GridFS para almacenar los PDF originales."""
 import asyncio
+import inspect
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -183,6 +184,39 @@ class GridFSRepository:
             content_type=grid_out.content_type,
         )
 
+    async def find_upload_files(
+        self,
+        document_id: str,
+        *,
+        limit: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Find a bounded set of GridFS files explicitly tied to one upload.
+
+        The two-result cap lets callers distinguish a unique association from
+        duplicate/ambiguous metadata without scanning or matching by checksum.
+        """
+        if not isinstance(document_id, str) or not document_id:
+            raise ValueError("document_id must be a non-empty string")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer")
+
+        cursor = (
+            self.db["fs.files"]
+            .find(
+                {"metadata.document_id": document_id},
+                {
+                    "_id": 1,
+                    "length": 1,
+                    "metadata": 1,
+                    "filename": 1,
+                    "uploadDate": 1,
+                },
+            )
+            .sort([("_id", 1)])
+            .limit(limit)
+        )
+        return await cursor.to_list(length=limit)
+
     async def read(self, file_id: ObjectId) -> bytes:
         """Devuelve el contenido completo del archivo.
 
@@ -191,6 +225,41 @@ class GridFSRepository:
         bucket = self._bucket()
         grid_out = await bucket.open_download_stream(file_id)
         return await grid_out.read()
+
+    async def iter_read_chunks(
+        self,
+        file_id: ObjectId,
+        *,
+        block_size: int = 64 * 1024,
+    ):
+        """Yield bounded download blocks and always close the GridFS stream.
+
+        This additive streaming API leaves :meth:`read` unchanged for existing
+        callers. GridFS close is local/resource cleanup; it never deletes data.
+        """
+        if not isinstance(file_id, ObjectId):
+            raise ValueError("file_id must be an ObjectId")
+        if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size <= 0:
+            raise ValueError("block_size must be a positive integer")
+
+        grid_out = await self._bucket().open_download_stream(file_id)
+        try:
+            while True:
+                block = await grid_out.read(block_size)
+                if not block:
+                    break
+                yield block
+        finally:
+            close_result = grid_out.close()
+            if inspect.isawaitable(close_result):
+                close_task = asyncio.ensure_future(close_result)
+                try:
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError:
+                    try:
+                        await asyncio.shield(close_task)
+                    finally:
+                        raise
 
     async def delete(self, file_id: ObjectId) -> bool:
         """Elimina el archivo y sus chunks.
