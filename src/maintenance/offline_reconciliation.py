@@ -1,14 +1,14 @@
 """Isolated 6.10 inventory and reconciliation components.
 
-This module is intentionally not imported by the API, maintenance lifecycle, or
-any CLI entrypoint. The 6.9.1/6.9.2 active-window integration is still pending.
-Mutations require an injected window contract and are currently exercised only
-with isolated repository fixtures; they do not open or bypass the 6.9 gate.
+This module is intentionally not imported by the API or any CLI entrypoint.
+Mutations require the ephemeral capability returned by OfflineMaintenance;
+inventory remains read-only and no persistent authorization is issued.
 """
 
 from __future__ import annotations
 
 import hashlib
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
@@ -721,8 +721,8 @@ class OfflineReconciler:
         gridfs_repository,
         gridfs_cleanup_repository,
         processing_repository,
-        journal: DurableJournal,
         window: OfflineWindowContract,
+        journal: DurableJournal | None = None,
     ):
         self.scanner = scanner
         self.documents = documents
@@ -730,9 +730,18 @@ class OfflineReconciler:
         self.gridfs = gridfs_repository
         self.gridfs_cleanup = gridfs_cleanup_repository
         self.processing = processing_repository
-        self.journal = journal
+        # A real OfflineWindow owns the durable run context and lock. Reject
+        # accidental split-brain wiring; simple test contracts may omit these.
+        window_journal = getattr(window, "journal", journal)
+        window_run_id = getattr(window, "run_id", None)
+        if journal is not None and window_journal is not journal:
+            raise ValueError("reconciler journal must be owned by the offline window")
+        if window_journal is None:
+            raise ValueError("reconciler requires the offline window journal")
+        self.journal = window_journal
         self.window = window
-        self.run_id = str(uuid4())
+        self.run_id = window_run_id or str(uuid4())
+        self._action_lock = getattr(window, "serialize_actions", lambda: None)()
 
     async def execute(
         self,
@@ -745,6 +754,50 @@ class OfflineReconciler:
             return ActionResult(candidate.candidate_id, action, "rejected", "class/action mismatch")
         if self.scanner._issued.get(candidate.candidate_id) is not candidate:
             return ActionResult(candidate.candidate_id, action, "rejected", "candidate not from current inventory")
+        try:
+            if self._action_lock is not None:
+                async with self._action_lock:
+                    return await self._within_window(candidate, action, lease_until)
+            return await self._within_window(candidate, action, lease_until)
+        except (asyncio.CancelledError, TimeoutError):
+            await self._revoke_window("reconciliation cancelled or timed out")
+            raise
+
+    async def _within_window(self, candidate, action, lease_until):
+        remaining = getattr(self.window, "remaining_seconds", None)
+        if remaining is not None:
+            remaining = remaining() if callable(remaining) else remaining
+            if remaining <= 0:
+                await self._revoke_window("offline window expired before action")
+                raise TimeoutError("offline window expired before mutation")
+            task = asyncio.create_task(
+                self._execute_approved(candidate, action, lease_until)
+            )
+            try:
+                done, _ = await asyncio.wait({task}, timeout=remaining)
+            except asyncio.CancelledError:
+                task.cancel()
+                task.add_done_callback(self._consume_task_result)
+                await self._revoke_window("reconciliation cancelled; external outcome uncertain")
+                raise
+            if task not in done:
+                task.cancel()
+                task.add_done_callback(self._consume_task_result)
+                await self._revoke_window("reconciliation timed out; external outcome uncertain")
+                raise TimeoutError("offline reconciliation operation timed out")
+            return task.result()
+        return await self._execute_approved(candidate, action, lease_until)
+
+    @staticmethod
+    def _consume_task_result(task):
+        if not task.cancelled():
+            try:
+                task.exception()
+            except BaseException:
+                pass
+
+    async def _execute_approved(self, candidate, action, lease_until):
+        await self.window.assert_active()
         if action is OfflineAction.ASSOCIATE_COMPLETE:
             return await self._associate(candidate, lease_until)
         if action is OfflineAction.DELETE_PARTIAL:
@@ -778,6 +831,10 @@ class OfflineReconciler:
             await revoke(reason)
 
     async def _assert_window(self, candidate, operation):
+        remaining = getattr(self.window, "remaining_seconds", None)
+        if remaining is not None and (remaining() if callable(remaining) else remaining) <= 0:
+            await self._revoke_window("offline window expired before mutation")
+            raise TimeoutError("offline window expired before mutation")
         await self.window.assert_active()
         await self.window.revalidate(candidate, operation)
         await self.window.assert_active()

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -12,10 +13,41 @@ from src.maintenance.offline_maintenance import (
     JournalCorrupt,
     OfflineMaintenance,
     OfflineSettings,
+    OfflineWindow,
+    DurableJournal,
     Phase,
     ProtocolError,
     read_journal,
 )
+
+
+class WindowEvidenceTestAdapter:
+    async def validate_window(self, *, operation, candidate_id=None):
+        return Evidence(
+            "validate_window", True, False,
+            {
+                "operation": operation,
+                "window_valid": True,
+                "resource_identities_valid": True,
+                "topology_valid": True,
+                "mongo_ip_current": True,
+                "writers_absent": True,
+                "restart_policies_disabled": True,
+            },
+        )
+
+
+def _real_window(tmp_path, *, expires_at=None):
+    run_id = "window-test"
+    journal = DurableJournal(tmp_path / "window.jsonl")
+    lock = FileOperatorLock(tmp_path / "window.lock")
+    lock.acquire()
+    journal.append(run_id, Phase.RECONCILE, "offline_window_opened")
+    window = OfflineWindow(
+        WindowEvidenceTestAdapter(), lock, journal, run_id=run_id,
+        expires_at=expires_at or time.monotonic() + 10,
+    )
+    return window, lock
 
 
 class FakeAdapter:
@@ -228,6 +260,170 @@ def test_lock_is_exclusive_and_released(tmp_path):
     replacement = FileOperatorLock(path)
     replacement.acquire()
     replacement.release()
+
+
+def test_explicit_recovery_reviews_journal_preserves_lock_history_and_requires_fresh_preflight(
+    tmp_path,
+):
+    lock_path = tmp_path / "operator.lock"
+    journal_path = tmp_path / "journal.jsonl"
+    journal = DurableJournal(journal_path)
+    journal.append("interrupted-run", Phase.RECONCILE, "run_started")
+    journal.append("interrupted-run", Phase.RECONCILE, "offline_window_opened")
+    journal.append("interrupted-run", Phase.RECONCILE, "offline_window_revoked")
+    lock = FileOperatorLock(lock_path)
+    lock.acquire()
+    lock.bind_recovery_context(journal_path, "interrupted-run")
+    lock.retain_for_recovery()
+
+    FileOperatorLock.recover_explicitly(
+        lock_path,
+        journal_path,
+        operator_confirmation=FileOperatorLock.RECOVERY_CONFIRMATION,
+    )
+    lock_history = [
+        json.loads(line) for line in lock_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [item["state"] for item in lock_history] == [
+        "active", "recovery_required", "released"
+    ]
+    assert read_journal(journal_path)[-1]["event"] == "operator_lock_recovery_approved"
+
+    adapter = FakeAdapter(simulated=True)
+    result = asyncio.run(
+        OfflineMaintenance(
+            adapter,
+            journal_path=journal_path,
+            lock_path=lock_path,
+            settings=OfflineSettings(total_timeout_seconds=5),
+        ).run()
+    )
+    assert result.safe_to_mutate is False
+    assert "preflight" in adapter.calls
+
+
+def test_explicit_recovery_rejects_unmatched_journal_intent(tmp_path):
+    lock_path = tmp_path / "operator.lock"
+    journal_path = tmp_path / "journal.jsonl"
+    journal = DurableJournal(journal_path)
+    journal.append(
+        "interrupted-run", Phase.RECONCILE, "run_started"
+    )
+    journal.append(
+        "interrupted-run",
+        Phase.RECONCILE,
+        "candidate_action_intent",
+        candidate_id="candidate-1",
+        action="delete_partial",
+        operation="delete_partial",
+    )
+    lock = FileOperatorLock(lock_path)
+    lock.acquire()
+    lock.bind_recovery_context(journal_path, "interrupted-run")
+    lock.retain_for_recovery()
+
+    with pytest.raises(ProtocolError, match="without a durable terminal"):
+        FileOperatorLock.recover_explicitly(
+            lock_path,
+            journal_path,
+            operator_confirmation=FileOperatorLock.RECOVERY_CONFIRMATION,
+        )
+    with pytest.raises(ProtocolError, match="explicit recovery"):
+        FileOperatorLock(lock_path).acquire()
+
+
+def test_explicit_recovery_rejects_journal_not_bound_to_lock_and_run(tmp_path):
+    lock_path = tmp_path / "operator.lock"
+    journal_path = tmp_path / "interrupted.jsonl"
+    foreign_path = tmp_path / "foreign.jsonl"
+    journal = DurableJournal(journal_path)
+    journal.append("interrupted-run", Phase.RECONCILE, "run_started")
+    journal.append("interrupted-run", Phase.RECONCILE, "offline_window_revoked")
+    lock = FileOperatorLock(lock_path)
+    lock.acquire()
+    lock.bind_recovery_context(journal_path, "interrupted-run")
+    lock.retain_for_recovery()
+
+    foreign = DurableJournal(foreign_path)
+    foreign.append("interrupted-run", Phase.RECONCILE, "run_started")
+    with pytest.raises(ProtocolError, match="journal path does not match"):
+        FileOperatorLock.recover_explicitly(
+            lock_path,
+            foreign_path,
+            operator_confirmation=FileOperatorLock.RECOVERY_CONFIRMATION,
+        )
+
+    journal_path.unlink()
+    unrelated = DurableJournal(journal_path)
+    unrelated.append("different-run", Phase.RECONCILE, "run_started")
+    with pytest.raises(ProtocolError, match="does not match the interrupted execution"):
+        FileOperatorLock.recover_explicitly(
+            lock_path,
+            journal_path,
+            operator_confirmation=FileOperatorLock.RECOVERY_CONFIRMATION,
+        )
+    assert json.loads(lock_path.read_text(encoding="utf-8").splitlines()[-1])[
+        "state"
+    ] == "recovery_required"
+
+
+@pytest.mark.asyncio
+async def test_real_window_close_waits_for_inflight_action(tmp_path):
+    window, lock = _real_window(tmp_path)
+    action_lock = window.serialize_actions()
+    await action_lock.acquire()
+    closing = asyncio.create_task(window.close())
+    await asyncio.sleep(0)
+    assert not closing.done()
+    with pytest.raises(ProtocolError, match="lock"):
+        FileOperatorLock(tmp_path / "window.lock").acquire()
+    action_lock.release()
+    await closing
+    assert not lock._path_is_owned()
+    assert read_journal(tmp_path / "window.jsonl")[-1]["event"] == "offline_window_closed"
+
+
+@pytest.mark.asyncio
+async def test_real_window_expiration_revokes_and_retains_lock(tmp_path):
+    window, _ = _real_window(tmp_path, expires_at=time.monotonic() - 1)
+    with pytest.raises(TimeoutError):
+        await window.assert_active()
+    assert window._revoked
+    with pytest.raises(ProtocolError, match="revoked"):
+        await window.assert_active()
+    with pytest.raises(ProtocolError, match="explicit recovery"):
+        FileOperatorLock(tmp_path / "window.lock").acquire()
+    assert read_journal(tmp_path / "window.jsonl")[-1]["event"] == "offline_window_revoked"
+
+
+@pytest.mark.asyncio
+async def test_window_timeout_does_not_wait_for_noncooperative_action(tmp_path):
+    from src.maintenance.offline_reconciliation import OfflineReconciler
+
+    window, _ = _real_window(tmp_path, expires_at=time.monotonic() + 0.03)
+    reconciler = object.__new__(OfflineReconciler)
+    reconciler.window = window
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def noncooperative(*_args):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await finish.wait()
+
+    reconciler._execute_approved = noncooperative
+    with pytest.raises(TimeoutError):
+        await reconciler._within_window(None, None, None)
+    assert entered.is_set()
+    assert window._revoked
+    with pytest.raises(ProtocolError, match="revoked"):
+        await window.assert_active()
+    with pytest.raises(ProtocolError, match="explicit recovery"):
+        FileOperatorLock(tmp_path / "window.lock").acquire()
+    finish.set()
+    await asyncio.sleep(0)
 
 
 def test_timeout_and_total_window_fail_closed(tmp_path):

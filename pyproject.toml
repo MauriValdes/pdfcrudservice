@@ -27,4 +27,5 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "integration: tests that require external services such as MongoDB",
+    "docker_lab: explicit disposable Docker lab; requires the dedicated Ubuntu WSL daemon",
 ]

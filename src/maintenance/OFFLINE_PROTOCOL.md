@@ -1,28 +1,30 @@
-# Offline maintenance protocol (6.9.2 implementation boundary)
+# Offline maintenance protocol (6.9.2–6.10 implementation boundary)
 
 `OfflineMaintenance` implements the controller-side state sequence:
 
 `preflight → network_quarantined → writers_drained → mongo_recovered → complete/aborted`
 
-`backup` remains unimplemented. The independent 6.10 module now contains a
-bounded read-only inventory and individually callable reconciliation
-components, but neither is imported by an API, CLI, maintenance lifecycle, or
-other operational entrypoint. They do not provide an active production window.
+`backup` remains unimplemented. The 6.10 reconciler is connected to the
+ephemeral `OfflineWindow` capability: it shares that window's journal and
+`run_id`, serializes approved actions, checks remaining window time, and
+revalidates before each mutation. The scanner remains read-only. The reconciler
+is still not wired to an API, CLI, or operational maintenance entrypoint.
 Every 6.9 adapter result must name exactly the requested known operation.
 Evidence flags and required detail fields are strict booleans; precondition
 evidence is bound to the phase being checked, and the connection census must
 explicitly report `unexpected_connections: false`.
 
-The production gate is **unconditionally closed in this unit**. The result
-always has `safe_to_mutate=False`, and no authorization/capability is returned.
-Neither configuration nor adapter-supplied `verified`/`simulated` claims can
-open it. A successful protocol pass is not authorization for a future operation.
+`safe_to_mutate` remains unconditionally `False`; the controller returns only
+the in-memory window object on a successful protocol pass, not a durable
+authorization. The reconciler can consume that ephemeral object internally,
+but no operational entrypoint currently wires the two. Adapter claims alone do
+not establish real isolation.
 
-## Exclusive window contract for future actions
+## Exclusive window capability
 
-Reconciliation and backup must not accept a detached boolean/result as
-authorization. When those actions are implemented after validated 6.9.1, each
-must execute through an active window that:
+Reconciliation must not accept a detached boolean/result as authorization. The
+internal reconciler accepts only the ephemeral window contract; the controller
+does not issue a persistent authorization:
 
 - owns the exclusive operator lock for the full action and checks its owner
   identity before use and release;
@@ -33,11 +35,10 @@ must execute through an active window that:
 - aborts on expiry, lock loss, timeout, cancellation, journal failure, or
   ambiguous result. No authorization remains usable after lock release.
 
-This is a contract only; this unit does not implement those actions or issue the
-window capability. 6.10's action component accepts this contract only as an
-injected dependency for isolated fixture testing; no production implementation
-is present and no simulated/fake window can be selected by configuration or an
-entrypoint.
+`OfflineWindow` implements the local capability contract, but tests inject
+window test doubles and typed evidence from test adapters. These tests verify
+control flow and lock/journal behavior; they do not prove Docker/network
+isolation or authorize an operational run. No runtime entrypoint is wired.
 
 ## 6.10 inventory and internal action components
 
@@ -88,11 +89,94 @@ writer isolation required by 6.9.1.
 The action tests use isolated fake collections/repositories for race and
 acknowledgement faults, plus disposable records in `pdf_database_test` with real
 MongoDB/GridFS repositories for association, partial deletion, cleanup,
-millisecond BSON timestamps and references. Their injected window remains a
-test double; this does not provide production authorization or verified writer
-exclusion. Until 6.9.1 and the active exclusive-window integration are accepted,
-do not invoke these internal mutators against an operational database. No
-`reconcile-offline` command or runtime wiring is added.
+millisecond BSON timestamps and references. The MongoDB interruption test
+performs ownership acquisition against MongoDB, injects a failure before the
+repository finalization call, waits for that ownership lease to expire, then
+checks the document, original file, chunks, ambiguous classification, and
+journal. The injected failure is not a network partition/cancellation test.
+Those repository integration cases inject a `TestWindow`; they prove repository
+and GridFS effects in the isolated test database, not real window authorization.
+
+The separately opted-in `tests/test_offline_reconciliation_docker_lab.py`
+completed once: **1 passed in 392.96 seconds**. It used a dedicated Docker
+Engine in Ubuntu WSL2 with a private socket and data-root, and reused the
+approved disposable 6.9.2 Compose lab and real Docker adapter. In one process it
+ran `OfflineMaintenance`, opened the actual ephemeral `OfflineWindow`, and
+executed `OfflineReconciler` against the recovered MongoDB using only its
+internal Docker-network address (no published MongoDB port). It verified the
+same MongoDB container identity and data volume after recovery, stopped writers,
+the persisted association, exact GridFS bytes and chunk presence, a single
+shared `run_id`/journal with the acquire/finalize results, and window
+revocation/close. The disposable project and its images/build cache were removed
+afterward.
+
+The test is marked `docker_lab` and requires `PDF_OFFLINE_DOCKER_LAB=1` plus
+the dedicated WSL `DOCKER_HOST`. It collects normally and skips at invocation
+before loading the sibling infrastructure test module unless explicitly opted
+in; ordinary regressions do not require Ubuntu WSL, that daemon, or the sibling
+checkout.
+
+This demonstrates effective writer exclusion and one real reconciliation
+sequence in that disposable topology. It is not a production invocation:
+there is no runtime command wired and `safe_to_mutate` remains `False`.
+Window expiry, concurrent close, and a cancellation-ignoring operation are
+covered by unit tests with test adapters; a real external Mongo timeout or
+cancellation ambiguity was not induced. Unknown/ambiguous artifact preservation
+is covered by synthetic scanner/reconciler fixtures, not a real-Mongo unknown
+artifact case.
+
+### Recovery after interruption
+
+On timeout, cancellation, ambiguous result, or journal failure, the window is
+revoked and the persistent operator lock is retained for recovery. Do not retry
+the action, delete/recreate the lock file, or infer rollback from task
+cancellation. Recovery requires an operator to:
+
+1. stop/contain the maintenance process and verify that no non-cooperative task
+   or external operation can still mutate MongoDB/GridFS;
+2. preserve the lock and journal, then review the complete hash-chained journal
+   for unmatched intents and ambiguous outcomes;
+3. using read-only inspection, compare the exact document, GridFS file,
+   chunks, references, checksums, and ownership/lease state; preserve artifacts
+   if any identity or result remains uncertain; and
+4. proceed only after a separately approved recovery operation establishes a
+   valid lock state and performs a fresh offline preflight/inventory. Never
+   replay the journaled mutation automatically.
+
+There is no CLI recovery command. The only supported transition from
+`recovery_required` is the operator-only
+`FileOperatorLock.recover_explicitly` method. It requires the existing journal, an exact explicit
+confirmation that the journal and external quiescence were reviewed, exclusive
+advisory ownership of the existing lock file, a valid history ending in
+`recovery_required`, a journal path/run/checkpoint hash bound into that lock
+record by the interrupted run, and no journal intent lacking a durable
+terminal result. A different valid journal, even one with the same `run_id`, is
+rejected.
+It appends a recovery decision to the journal and then appends `released` to the
+existing lock history; it never deletes, rewrites, or truncates that history.
+Call it only after steps 1–3 above. It does not independently prove external
+quiescence or resolve an ambiguous mutation. Every later maintenance run starts
+with a complete fresh preflight; recovery never replays an operation. Direct
+editing/replacement of the lock file is not a supported procedure.
+
+### Block V acceptance status (6.10)
+
+The checked 6.10 criteria in `PLAN_DESARROLLO_ETAPA_6.md` require classification
+and preservation of unknowns, individually approved/revalidated actions,
+isolated Mongo/GridFS integration, and no duplicate association or damage on
+rerun. Synthetic fixtures cover classifications, unknown/shared/ambiguous
+preservation, races, and idempotence. Real MongoDB testing records cover
+association, partial deletion, completed cleanup, shared references, and
+interrupted ownership/finalization with an expired lease. The real Mongo fixture
+verifies documents/files/chunks and durable journal records. Unknown-artifact
+preservation has no real-Mongo integration case.
+
+The real integration criterion for one individually approved 6.10 association
+through the exclusive window is demonstrated by the opt-in run above.
+Operational use remains **implemented-disabled**: no runtime command is wired,
+`safe_to_mutate` remains `False`, and this lab result does not authorize
+mutations outside its disposable topology. Real external timeout/cancellation
+ambiguity and a real-Mongo unknown-artifact case remain unvalidated.
 
 ## Adapter contract still required from infrastructure (6.9.1)
 

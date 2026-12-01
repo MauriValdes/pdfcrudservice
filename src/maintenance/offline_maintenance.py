@@ -130,6 +130,23 @@ class OfflineWindow:
         self._run_id = run_id
         self._expires_at = expires_at
         self._revoked = False
+        self._action_lock = asyncio.Lock()
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
+    def journal(self) -> DurableJournal:
+        return self._journal
+
+    @property
+    def remaining_seconds(self) -> float:
+        return max(0.0, self._expires_at - time.monotonic())
+
+    def serialize_actions(self):
+        """Return the window-scoped lock used to serialize reconciliation."""
+        return self._action_lock
 
     async def assert_active(self) -> None:
         try:
@@ -178,15 +195,18 @@ class OfflineWindow:
         if self._revoked:
             return
         try:
-            self._assert_local_active()
-            self._lock.assert_owned()
-            self._assert_journal_healthy()
-            self._journal.append(
-                self._run_id, Phase.RECONCILE, "offline_window_closed"
-            )
-            self._lock.release()
+            async with self._action_lock:
+                self._assert_local_active()
+                self._lock.assert_owned()
+                self._assert_journal_healthy()
+                self._journal.append(
+                    self._run_id, Phase.RECONCILE, "offline_window_closed"
+                )
+                self._lock.release()
         except BaseException as error:
             await self._revoke(f"window close failed: {type(error).__name__}")
+            if isinstance(error, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                raise
             raise ProtocolError("offline window close failed closed") from error
         self._revoked = True
 
@@ -254,12 +274,18 @@ class FileOperatorLock:
     """OS-locked persistent file for cooperating operators; not isolation proof."""
 
     _MAX_HISTORY_BYTES = 1024 * 1024
+    RECOVERY_CONFIRMATION = (
+        "I_REVIEWED_THE_JOURNAL_AND_VERIFIED_NO_PRIOR_OPERATIONS_ARE_RUNNING"
+    )
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self._fd: int | None = None
         self._owner_token: str | None = None
         self._identity: tuple[int, int] | None = None
+        self._recovery_journal: Path | None = None
+        self._recovery_run_id: str | None = None
+        self._recovery_checkpoint: dict[str, Any] | None = None
 
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -312,9 +338,155 @@ class FileOperatorLock:
             return
         try:
             if self._path_is_owned():
+                self._capture_recovery_checkpoint()
                 self._append_state("recovery_required")
         finally:
             self._close_fd()
+
+    def bind_recovery_context(
+        self, journal_path: str | Path, run_id: str
+    ) -> None:
+        """Bind future recovery markers to this run's durable journal."""
+        self.assert_owned()
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("recovery run_id must be a non-empty string")
+        self._recovery_journal = Path(journal_path).resolve()
+        self._recovery_run_id = run_id
+
+    def _capture_recovery_checkpoint(self) -> None:
+        self._recovery_checkpoint = None
+        if self._recovery_journal is None or self._recovery_run_id is None:
+            return
+        try:
+            records = read_journal(self._recovery_journal)
+            if not records or records[-1].get("run_id") != self._recovery_run_id:
+                return
+            tail = records[-1]
+            self._recovery_checkpoint = {
+                "recovery_journal_path": str(self._recovery_journal),
+                "recovery_run_id": self._recovery_run_id,
+                "recovery_journal_sequence": tail["sequence"],
+                "recovery_journal_hash": tail["hash"],
+            }
+        except BaseException:
+            # A missing/corrupt checkpoint is fail-closed: recovery will refuse
+            # the legacy unbound recovery marker.
+            self._recovery_checkpoint = None
+
+    @classmethod
+    def recover_explicitly(
+        cls,
+        path: str | Path,
+        journal_path: str | Path,
+        *,
+        operator_confirmation: str,
+    ) -> None:
+        """Explicitly clear recovery-required state after journal and quiescence review.
+
+        The OS advisory lock is held while the history and journal are checked,
+        the recovery decision is journaled, and the released state is appended.
+        This never resumes or replays the interrupted operation.
+        """
+        if operator_confirmation != cls.RECOVERY_CONFIRMATION:
+            raise ProtocolError("explicit operator recovery confirmation required")
+        lock = cls(path)
+        lock._fd = os.open(lock.path, os.O_RDWR)
+        try:
+            _lock_file(lock._fd)
+            lock._identity = _identity(os.fstat(lock._fd))
+            os.lseek(lock._fd, 0, os.SEEK_SET)
+            lock_state = _read_lock_state(
+                os.read(lock._fd, cls._MAX_HISTORY_BYTES + 1)
+            )
+            if lock_state is None or lock_state.get("state") != "recovery_required":
+                raise ProtocolError("operator lock is not awaiting explicit recovery")
+            recorded_journal = lock_state.get("recovery_journal_path")
+            if (
+                not isinstance(recorded_journal, str)
+                or Path(recorded_journal).resolve() != Path(journal_path).resolve()
+            ):
+                raise ProtocolError(
+                    "recovery journal path does not match the interrupted lock"
+                )
+            records = read_journal(journal_path)
+            if not records:
+                raise ProtocolError("recovery requires a non-empty valid journal")
+            run_id = lock_state.get("recovery_run_id")
+            checkpoint_sequence = lock_state.get("recovery_journal_sequence")
+            checkpoint_hash = lock_state.get("recovery_journal_hash")
+            checkpoint = next(
+                (
+                    record for record in records
+                    if record.get("sequence") == checkpoint_sequence
+                ),
+                None,
+            )
+            if (
+                not isinstance(run_id, str)
+                or checkpoint is None
+                or checkpoint.get("run_id") != run_id
+                or checkpoint.get("hash") != checkpoint_hash
+                or not any(
+                    record.get("run_id") == run_id
+                    and record.get("event") == "run_started"
+                    for record in records
+                )
+                or any(
+                    record.get("sequence", -1) > checkpoint_sequence
+                    and not (
+                        record.get("event") == "operator_lock_recovery_approved"
+                        and record.get("run_id") == run_id
+                    )
+                    for record in records
+                )
+            ):
+                raise ProtocolError(
+                    "recovery journal does not match the interrupted execution"
+                )
+            cls._require_journal_quiescent(records)
+            journal = DurableJournal(journal_path)
+            journal.append(
+                run_id,
+                Phase.RECONCILE,
+                "operator_lock_recovery_approved",
+                lock_state="recovery_required",
+                reviewed_through_sequence=records[-1]["sequence"],
+                confirmation="operator reviewed journal and external quiescence",
+            )
+            lock._append_state("released")
+        finally:
+            lock._close_fd()
+
+    @staticmethod
+    def _require_journal_quiescent(records: list[dict[str, Any]]) -> None:
+        pending_controller: dict[tuple[str, str, str], int] = {}
+        pending_reconcile: dict[tuple[str, str, str, str], int] = {}
+        for record in records:
+            event = record.get("event")
+            if event == "operation_started":
+                key = (record["run_id"], record["phase"], record["operation"])
+                pending_controller[key] = pending_controller.get(key, 0) + 1
+            elif event in {"operation_completed", "operation_outcome_ambiguous"}:
+                key = (record["run_id"], record["phase"], record["operation"])
+                if pending_controller.get(key, 0) > 1:
+                    pending_controller[key] -= 1
+                else:
+                    pending_controller.pop(key, None)
+            elif event == "candidate_action_intent":
+                key = (record["run_id"], record.get("candidate_id", ""),
+                       record.get("action", ""), record.get("operation", ""))
+                pending_reconcile[key] = pending_reconcile.get(key, 0) + 1
+            elif event == "candidate_operation_result":
+                key = (record["run_id"], record.get("candidate_id", ""),
+                       record.get("action", ""), record.get("operation", ""))
+                if pending_reconcile.get(key, 0) > 1:
+                    pending_reconcile[key] -= 1
+                else:
+                    pending_reconcile.pop(key, None)
+        if pending_controller or pending_reconcile:
+            raise ProtocolError(
+                "journal contains an operation without a durable terminal outcome"
+            )
 
     def _append_state(self, state: str) -> None:
         record = {
@@ -323,6 +495,8 @@ class FileOperatorLock:
             "pid": os.getpid(),
             "timestamp": _now(),
         }
+        if state == "recovery_required" and self._recovery_checkpoint is not None:
+            record.update(self._recovery_checkpoint)
         payload = (
             json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
         ).encode("utf-8")
@@ -502,6 +676,7 @@ class OfflineMaintenance:
         try:
             lock.acquire()
             journal = DurableJournal(self.journal_path)
+            lock.bind_recovery_context(self.journal_path, run_id)
             old = read_journal(self.journal_path)
             # An earlier run is informational only. This invocation starts from
             # preflight and never replays an operation from journal state.
@@ -897,6 +1072,12 @@ def _read_lock_state(content: bytes) -> dict[str, Any] | None:
     except (ValueError, UnicodeDecodeError):
         return None
     required = {"state", "owner_token", "pid", "timestamp"}
+    recovery_fields = {
+        "recovery_journal_path",
+        "recovery_run_id",
+        "recovery_journal_sequence",
+        "recovery_journal_hash",
+    }
     if (
         not records
         or not isinstance(records[0], dict)
@@ -906,13 +1087,37 @@ def _read_lock_state(content: bytes) -> dict[str, Any] | None:
     for record in records:
         if (
             not isinstance(record, dict)
-            or set(record) != required
             or record.get("state")
             not in {"active", "released", "recovery_required"}
             or type(record.get("pid")) is not int
             or record["pid"] <= 0
             or not isinstance(record.get("timestamp"), str)
         ):
+            return None
+        record_fields = set(record)
+        if record.get("state") == "recovery_required":
+            if frozenset(record_fields) not in {
+                frozenset(required), frozenset(required | recovery_fields)
+            }:
+                return None
+            if recovery_fields.issubset(record_fields):
+                recovery_path = record.get("recovery_journal_path")
+                recovery_run_id = record.get("recovery_run_id")
+                recovery_sequence = record.get("recovery_journal_sequence")
+                recovery_hash = record.get("recovery_journal_hash")
+                if (
+                    not isinstance(recovery_path, str)
+                    or not Path(recovery_path).is_absolute()
+                    or not isinstance(recovery_run_id, str)
+                    or not recovery_run_id
+                    or type(recovery_sequence) is not int
+                    or recovery_sequence < 0
+                    or not isinstance(recovery_hash, str)
+                    or len(recovery_hash) != 64
+                    or any(char not in "0123456789abcdef" for char in recovery_hash)
+                ):
+                    return None
+        elif record_fields != required:
             return None
         try:
             timestamp = datetime.fromisoformat(record["timestamp"])
@@ -926,7 +1131,7 @@ def _read_lock_state(content: bytes) -> dict[str, Any] | None:
         elif record["owner_token"] is not None:
             return None
     for previous, current in zip(records, records[1:]):
-        if previous["state"] not in {"active", "released"} or current[
+        if previous["state"] not in {"active", "released", "recovery_required"} or current[
             "state"
         ] not in {"active", "released", "recovery_required"}:
             return None
@@ -936,6 +1141,8 @@ def _read_lock_state(content: bytes) -> dict[str, Any] | None:
         }:
             return None
         if previous["state"] == "released" and current["state"] != "active":
+            return None
+        if previous["state"] == "recovery_required" and current["state"] != "released":
             return None
     return records[-1]
 

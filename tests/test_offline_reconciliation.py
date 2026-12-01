@@ -515,6 +515,41 @@ async def test_complete_original_association_revalidates_and_is_idempotent(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_interrupted_after_ownership_preserves_original_and_blocks_retry(tmp_path):
+    entry = _upload()
+    system = _system([entry[0]], [entry[1]], [entry[2]])
+    candidate = next(
+        item for item in (await system[4].scan_batch()).items
+        if item.classification is AnomalyClass.COMPLETE_RECOVERABLE
+    )
+
+    async def interrupted_finalize(*_args):
+        system[5].finalizations += 1
+        raise TimeoutError("interrupted after ownership acquisition")
+
+    system[5].finalize_upload = interrupted_finalize
+    reconciler = _reconciler(tmp_path, system)
+    result = await reconciler.execute(
+        candidate,
+        OfflineAction.ASSOCIATE_COMPLETE,
+        lease_until=datetime.now(timezone.utc) + timedelta(minutes=2),
+    )
+    assert result.outcome == "ambiguous"
+    original = await system[1].stat(entry[1]["_id"])
+    assert original is not None
+    # A fresh inventory cannot treat the leased uploading record as recoverable;
+    # no retry can finalize or delete the already-owned original.
+    fresh = next(
+        (item for item in (await system[4].scan_batch()).items
+         if item.classification is AnomalyClass.COMPLETE_RECOVERABLE),
+        None,
+    )
+    assert fresh is None
+    assert system[5].finalizations == 1
+    assert await system[1].stat(entry[1]["_id"]) is not None
+
+
+@pytest.mark.asyncio
 async def test_finalize_ack_loss_is_resolved_by_readback_without_duplicate_write(tmp_path):
     entry = _upload()
     system = _system([entry[0]], [entry[1]], [entry[2]])

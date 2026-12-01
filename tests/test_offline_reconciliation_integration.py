@@ -1,5 +1,6 @@
 """Real MongoDB/GridFS 6.10 actions on unique, disposable test records only."""
 
+import asyncio
 import hashlib
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -10,7 +11,7 @@ from bson import ObjectId
 
 from src.config.config import MONGO_TEST_DATABASE, settings
 from src.database.mongodb import MongoDB
-from src.maintenance.offline_maintenance import DurableJournal
+from src.maintenance.offline_maintenance import DurableJournal, read_journal
 from src.maintenance.offline_reconciliation import (
     AnomalyClass,
     OfflineAction,
@@ -183,6 +184,66 @@ async def test_real_mongo_association_handles_bson_timestamp_precision_and_share
         assert await gridfs.stat(file_id) is not None
     finally:
         await gridfs.delete(file_id)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_real_mongo_interrupted_association_preserves_file_and_chunks_after_lease_expiry(
+    offline_mongo_context, tmp_path, monkeypatch
+):
+    db, owned_docs, owned_files = offline_mongo_context
+    documents, gridfs, _, scanner, reconciler = _components(db, tmp_path)
+    content = b"%PDF-1.7\nownership acquired, finalization interrupted\n%%EOF"
+    doc_id, file_id = ObjectId(), ObjectId()
+    owned_docs.append(doc_id)
+    owned_files.append(file_id)
+    document = _upload_document(doc_id, content)
+    await documents.insert_one(document)
+    await gridfs.save(file_id, document["filename"], content, metadata=_metadata(document))
+    candidate = next(
+        item for item in (await scanner.scan_batch()).items
+        if item.classification is AnomalyClass.COMPLETE_RECOVERABLE
+        and item._document_id == doc_id
+    )
+    async def interrupt_finalize(*_args):
+        raise TimeoutError("injected interruption after durable ownership acquisition")
+
+    monkeypatch.setattr(reconciler.document_repository, "finalize_upload", interrupt_finalize)
+    result = await reconciler.execute(
+        candidate,
+        OfflineAction.ASSOCIATE_COMPLETE,
+        lease_until=datetime.now(timezone.utc) + timedelta(milliseconds=500),
+    )
+    assert result.outcome == "ambiguous"
+    persisted = await documents.find_one({"_id": doc_id})
+    assert persisted["status"] == "uploading"
+    assert persisted["file_id"] is None
+    assert await gridfs.stat(file_id) is not None
+    assert await db["fs.chunks"].find_one({"files_id": file_id}) is not None
+
+    await asyncio.sleep(0.6)
+    later_report = await scanner.scan_batch()
+    assert not any(
+        item.classification is AnomalyClass.COMPLETE_RECOVERABLE
+        and item._document_id == doc_id
+        for item in later_report.items
+    )
+    assert any(
+        item.classification is AnomalyClass.AMBIGUOUS_WRITE
+        and item._document_id == doc_id
+        for item in later_report.items
+    )
+    assert await gridfs.stat(file_id) is not None
+    assert await db["fs.chunks"].find_one({"files_id": file_id}) is not None
+    events = read_journal(reconciler.journal.path)
+    assert len({row["run_id"] for row in events}) == 1
+    assert any(
+        row["event"] == "candidate_operation_result"
+        and row.get("operation") == "finalize_upload"
+        and row.get("outcome") == "ambiguous"
+        for row in events
+    )
+    assert (await documents.find_one({"_id": doc_id}))["status"] == "uploading"
 
 
 @pytest.mark.integration
