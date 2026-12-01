@@ -14,6 +14,10 @@ from src.api.docs_api import get_document_service
 from src.api.pdf_validation import PdfValidationExecutor
 from src.config.config import settings
 from src.core.exceptions import DatabaseUnavailableError
+from src.core.request_correlation import (
+    reset_correlation_id,
+    set_correlation_id,
+)
 from src.database.mongodb import MongoDB
 from src.main import app
 from src.models.document import DocumentStatus
@@ -166,11 +170,80 @@ async def _isolated_http_environment():
         await finish()
 
 
-async def _post(client, filename: str, payload: bytes):
+async def _post(client, filename: str, payload: bytes, headers=None):
     return await client.post(
         "/documents/",
         files={"file": (filename, payload, "application/pdf")},
+        headers=headers,
     )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_correlation_persists_on_first_reservation_and_never_replaces_duplicate_or_legacy():
+    async with _isolated_http_environment() as (_db, repository, _service, checksums):
+        token = uuid.uuid4().hex
+        pdf_bytes = _make_pdf(token)
+        checksum = hashlib.sha256(pdf_bytes).hexdigest()
+        checksums.add(checksum)
+        original_id = f"receive-{token}"
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            created = await _post(
+                client,
+                f"correlation-{token}.pdf",
+                pdf_bytes,
+                headers=[("X-Correlation-ID", f" \t{original_id}\t ")],
+            )
+            assert created.status_code == 202
+            assert created.headers["x-correlation-id"] == original_id
+            document_id = created.json()["document_id"]
+
+            duplicate_id = f"duplicate-{token}"
+            duplicate = await _post(
+                client,
+                f"correlation-{token}.pdf",
+                pdf_bytes,
+                headers={"x-correlation-id": duplicate_id},
+            )
+            assert duplicate.status_code == 200
+            assert duplicate.headers["x-correlation-id"] == duplicate_id
+            assert duplicate.json()["document_id"] == document_id
+
+        persisted = await repository.collection.find_one({"checksum": checksum})
+        assert persisted["correlation_id"] == original_id
+
+        legacy_token = uuid.uuid4().hex
+        legacy_checksum = hashlib.sha256(legacy_token.encode()).hexdigest()
+        checksums.add(legacy_checksum)
+        legacy_document = {
+            "filename": f"legacy-{legacy_token}.pdf",
+            "checksum": legacy_checksum,
+            "size_bytes": 1,
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc),
+            "updated_at": datetime.now(timezone.utc),
+        }
+        await repository.collection.insert_one(legacy_document)
+        current_token = set_correlation_id(f"query-{legacy_token}")
+        try:
+            existing, created = await repository.reserve_document(
+                DocumentCreate(
+                    filename=legacy_document["filename"],
+                    checksum=legacy_checksum,
+                    size_bytes=1,
+                )
+            )
+        finally:
+            reset_correlation_id(current_token)
+        assert created is False
+        assert existing.correlation_id is None
+        reloaded_legacy = await repository.collection.find_one(
+            {"checksum": legacy_checksum}
+        )
+        assert "correlation_id" not in reloaded_legacy
 
 
 @pytest.mark.integration
@@ -325,13 +398,18 @@ async def test_http_recovers_expired_upload_reservation_without_file():
         checksums.add(checksum)
         original_owner = f"abandoned-owner-{token}"
         original_fence = f"abandoned-fence-{token}"
-        reservation, created = await repository.reserve_document(
-            DocumentCreate(
-                filename=f"original-{token}.pdf",
-                checksum=checksum,
-                size_bytes=len(pdf_bytes),
+        original_correlation = f"durable-reception-{token}"
+        correlation_token = set_correlation_id(original_correlation)
+        try:
+            reservation, created = await repository.reserve_document(
+                DocumentCreate(
+                    filename=f"original-{token}.pdf",
+                    checksum=checksum,
+                    size_bytes=len(pdf_bytes),
+                )
             )
-        )
+        finally:
+            reset_correlation_id(correlation_token)
         assert created is True
         original_document = await repository.collection.find_one(
             {"_id": ObjectId(reservation.id)}
@@ -359,7 +437,12 @@ async def test_http_recovers_expired_upload_reservation_without_file():
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://testserver"
         ) as client:
-            response = await _post(client, f"retry-{token}.pdf", pdf_bytes)
+            response = await _post(
+                client,
+                f"retry-{token}.pdf",
+                pdf_bytes,
+                headers={"X-Correlation-ID": f"recovery-request-{token}"},
+            )
 
         assert response.status_code == 202
         ticket = response.json()
@@ -378,6 +461,8 @@ async def test_http_recovers_expired_upload_reservation_without_file():
             {"checksum": checksum}
         )
         assert persisted["_id"] == ObjectId(reservation.id)
+        assert persisted["correlation_id"] == original_correlation
+        assert response.headers["x-correlation-id"] == f"recovery-request-{token}"
         assert _bson_utc_datetime(persisted["created_at"]) == original_created_at
         assert persisted["status"] == DocumentStatus.PENDING.value
         assert persisted["upload_owner_id"] != original_owner

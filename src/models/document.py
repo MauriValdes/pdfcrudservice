@@ -35,6 +35,8 @@ class DocumentModel(BaseModel):
     error_message: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.now)
     updated_at: datetime = Field(default_factory=datetime.now)
+    # Original HTTP reception correlation; absent on historical documents.
+    correlation_id: Optional[str] = None
 
     # Campos internos para reservas de carga en curso (no se exponen en la API).
     file_id: Optional[ObjectId] = None

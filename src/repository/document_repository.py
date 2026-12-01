@@ -16,6 +16,7 @@ from src.core.exceptions import DatabaseUnavailableError
 from src.models.document import DocumentModel, DocumentStatus
 from src.schemas.document import DocumentCreate, DocumentUpdate, DocumentResponse
 from src.config.config import settings
+from src.core.request_correlation import get_correlation_id
 from src.repository.gridfs_repository import GridFSRepository
 
 # Errores de conectividad de PyMongo/Motor que indican indisponibilidad de
@@ -104,6 +105,7 @@ class DocumentRepository:
             status=DocumentStatus.UPLOADING,
             created_at=now,
             updated_at=now,
+            correlation_id=get_correlation_id(),
             file_id=None,
             upload_owner_id=None,
             upload_lease_until=None,
@@ -113,6 +115,8 @@ class DocumentRepository:
             by_alias=True,
             exclude={"id"},
         )
+        if document.correlation_id is None:
+            document_data_for_insert.pop("correlation_id", None)
 
         try:
             result = await self.collection.insert_one(document_data_for_insert)

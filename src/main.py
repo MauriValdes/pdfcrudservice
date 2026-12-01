@@ -23,6 +23,7 @@ from fastapi import HTTPException, status  # noqa: E402
 
 from src.config.config import settings
 from src.core.logging_config import configure_logging
+from src.core.request_correlation import CorrelationContextMiddleware
 
 # Nombre del servicio: identifica el origen de cada registro.
 SERVICE_NAME = "ms3-crud"
@@ -102,6 +103,7 @@ app = FastAPI(
 
 # Manejo centralizado de excepciones de dominio (AppError -> JSON HTTP)
 register_exception_handlers(app)
+app.add_middleware(CorrelationContextMiddleware)
 
 app.include_router(docs_router)
 
