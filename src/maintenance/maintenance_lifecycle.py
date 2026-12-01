@@ -15,9 +15,11 @@ class MaintenanceLifecycle:
         *,
         manager_factory: Callable[[], object] | None = None,
         retry_connect_fn: Callable | None = None,
+        upload_scanner_factory: Callable | None = None,
     ):
         self._manager_factory = manager_factory
         self._retry_connect_fn = retry_connect_fn
+        self._upload_scanner_factory = upload_scanner_factory
         self._started = False
         self._ready = False
         self._manager = None
@@ -75,18 +77,28 @@ class MaintenanceLifecycle:
                     raise RuntimeError("MongoDB supervision task was not started")
                 self._ready = True
 
+                scanner = self._create_upload_scanner(manager, config)
+                scanner_task = asyncio.create_task(
+                    self._scan_uploads(scanner, config, stop_event)
+                )
                 stop_waiter = asyncio.create_task(stop_event.wait())
                 try:
                     done, _ = await asyncio.wait(
-                        {supervision_task, stop_waiter},
+                        {supervision_task, stop_waiter, scanner_task},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if stop_waiter in done or stop_event.is_set():
                         break
+                    if scanner_task in done:
+                        scanner_task.result()
+                        raise RuntimeError("Maintenance upload scan loop stopped")
                     # Consume supervisor outcome before handing reconnect to the
                     # existing retry_connect/backoff implementation.
                     supervision_task.result()
                 finally:
+                    if not scanner_task.done():
+                        scanner_task.cancel()
+                    await asyncio.gather(scanner_task, return_exceptions=True)
                     if not stop_waiter.done():
                         stop_waiter.cancel()
                     await asyncio.gather(stop_waiter, return_exceptions=True)
@@ -131,6 +143,48 @@ class MaintenanceLifecycle:
                 )
             finally:
                 self._manager = None
+
+    def _create_upload_scanner(self, manager, config):
+        factory = self._upload_scanner_factory
+        if factory is None:
+            from src.config.config import settings
+            from src.repository.gridfs_repository import GridFSRepository
+            from src.maintenance.upload_scanner import UploadCandidateScanner
+
+            factory = lambda owned_manager, batch_size: UploadCandidateScanner(
+                owned_manager.db[settings.mongo_collection],
+                GridFSRepository(owned_manager.db),
+                batch_size=batch_size,
+            )
+        return factory(manager, config.batch_size)
+
+    @staticmethod
+    async def _scan_uploads(scanner, config, stop_event) -> None:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    scanner.scan_batch(),
+                    timeout=config.operation_timeout_seconds,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Maintenance upload scan timed out")
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.warning(
+                    "Maintenance upload scan failed: exception_type=%s",
+                    type(error).__name__,
+                )
+
+            if stop_event.is_set():
+                return
+            try:
+                await asyncio.wait_for(
+                    stop_event.wait(),
+                    timeout=config.poll_interval_seconds,
+                )
+            except asyncio.TimeoutError:
+                continue
 
     @staticmethod
     async def _close_manager(manager) -> None:

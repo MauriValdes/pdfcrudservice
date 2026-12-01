@@ -45,6 +45,15 @@ class FakeMongoManager:
         self.indexes_ready = False
 
 
+class FakeUploadScanner:
+    async def scan_batch(self):
+        return []
+
+
+def _scanner_factory(manager, batch_size):
+    return FakeUploadScanner()
+
+
 def _settings(enabled=True):
     return MaintenanceSettings(
         enabled=enabled,
@@ -79,6 +88,7 @@ async def test_startup_owns_manager_and_publishes_internal_readiness():
     lifecycle = MaintenanceLifecycle(
         manager_factory=lambda: manager,
         retry_connect_fn=connect_with_retry,
+        upload_scanner_factory=_scanner_factory,
     )
     running = asyncio.create_task(lifecycle.run(_settings(), stop))
 
@@ -115,6 +125,7 @@ async def test_supervisor_failure_reconnects_once_then_recovers():
     lifecycle = MaintenanceLifecycle(
         manager_factory=lambda: manager,
         retry_connect_fn=connect_with_retry,
+        upload_scanner_factory=_scanner_factory,
     )
     running = asyncio.create_task(lifecycle.run(_settings(), stop))
     # Let startup finish before simulating the first established connection loss.
@@ -159,6 +170,7 @@ async def test_readiness_tracks_manager_indexes_supervisor_and_recovers():
     lifecycle = MaintenanceLifecycle(
         manager_factory=lambda: manager,
         retry_connect_fn=connect_with_retry,
+        upload_scanner_factory=_scanner_factory,
     )
     running = asyncio.create_task(lifecycle.run(_settings(), stop))
     for _ in range(100):
@@ -214,6 +226,7 @@ async def test_shutdown_during_connect_and_external_cancellation_close_owned_man
     lifecycle = MaintenanceLifecycle(
         manager_factory=lambda: manager,
         retry_connect_fn=blocked_connect,
+        upload_scanner_factory=_scanner_factory,
     )
     running = asyncio.create_task(lifecycle.run(_settings(), asyncio.Event()))
     await asyncio.wait_for(entered_connect.wait(), timeout=1)
@@ -238,6 +251,7 @@ async def test_stop_during_startup_connect_closes_manager_without_readiness():
     lifecycle = MaintenanceLifecycle(
         manager_factory=lambda: manager,
         retry_connect_fn=stop_aware_connect,
+        upload_scanner_factory=_scanner_factory,
     )
     stop = asyncio.Event()
     running = asyncio.create_task(lifecycle.run(_settings(), stop))
@@ -253,7 +267,10 @@ async def test_stop_during_startup_connect_closes_manager_without_readiness():
 @pytest.mark.asyncio
 async def test_lifecycle_instance_cannot_start_duplicate_local_loops():
     manager = FakeMongoManager()
-    lifecycle = MaintenanceLifecycle(manager_factory=lambda: manager)
+    lifecycle = MaintenanceLifecycle(
+        manager_factory=lambda: manager,
+        upload_scanner_factory=_scanner_factory,
+    )
     stop = asyncio.Event()
     stop.set()
 
@@ -262,3 +279,39 @@ async def test_lifecycle_instance_cannot_start_duplicate_local_loops():
         await lifecycle.run(_settings(), stop)
 
     assert manager.closed == 0
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_inflight_read_only_scan_and_closes_manager():
+    manager = FakeMongoManager()
+    scan_started = asyncio.Event()
+    scan_cancelled = asyncio.Event()
+
+    class BlockingScanner:
+        async def scan_batch(self):
+            scan_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                scan_cancelled.set()
+                raise
+
+    lifecycle = MaintenanceLifecycle(
+        manager_factory=lambda: manager,
+        retry_connect_fn=lambda **kwargs: _connect(kwargs["manager"]),
+        upload_scanner_factory=lambda owned_manager, batch_size: BlockingScanner(),
+    )
+    stop = asyncio.Event()
+    running = asyncio.create_task(lifecycle.run(_settings(), stop))
+    await asyncio.wait_for(scan_started.wait(), timeout=1)
+    stop.set()
+    await asyncio.wait_for(running, timeout=1)
+
+    assert scan_cancelled.is_set()
+    assert manager.closed == 1
+    assert lifecycle.ready is False
+
+
+async def _connect(manager):
+    manager.connected = True
+    manager.indexes_ready = True
