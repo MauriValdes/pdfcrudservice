@@ -312,6 +312,41 @@ async def test_shutdown_cancels_inflight_read_only_scan_and_closes_manager():
     assert lifecycle.ready is False
 
 
+@pytest.mark.asyncio
+async def test_lifecycle_runs_completed_original_cleanup_scanner_and_shuts_down():
+    manager = FakeMongoManager()
+    cleanup_scan_started = asyncio.Event()
+    cleanup_scan_cancelled = asyncio.Event()
+
+    class BlockingCleanupScanner:
+        async def scan_batch(self):
+            cleanup_scan_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cleanup_scan_cancelled.set()
+                raise
+
+    lifecycle = MaintenanceLifecycle(
+        manager_factory=lambda: manager,
+        retry_connect_fn=lambda **kwargs: _connect(kwargs["manager"]),
+        upload_scanner_factory=_scanner_factory,
+        cleanup_scanner_factory=lambda owned_manager, batch_size: (
+            BlockingCleanupScanner()
+        ),
+    )
+    stop = asyncio.Event()
+    running = asyncio.create_task(lifecycle.run(_settings(), stop))
+    await asyncio.wait_for(cleanup_scan_started.wait(), timeout=1)
+
+    stop.set()
+    await asyncio.wait_for(running, timeout=1)
+
+    assert cleanup_scan_cancelled.is_set()
+    assert manager.closed == 1
+    assert lifecycle.ready is False
+
+
 async def _connect(manager):
     manager.connected = True
     manager.indexes_ready = True

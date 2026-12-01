@@ -16,10 +16,12 @@ class MaintenanceLifecycle:
         manager_factory: Callable[[], object] | None = None,
         retry_connect_fn: Callable | None = None,
         upload_scanner_factory: Callable | None = None,
+        cleanup_scanner_factory: Callable | None = None,
     ):
         self._manager_factory = manager_factory
         self._retry_connect_fn = retry_connect_fn
         self._upload_scanner_factory = upload_scanner_factory
+        self._cleanup_scanner_factory = cleanup_scanner_factory
         self._started = False
         self._ready = False
         self._manager = None
@@ -78,8 +80,14 @@ class MaintenanceLifecycle:
                 self._ready = True
 
                 scanner = self._create_upload_scanner(manager, config)
+                cleanup_scanner = self._create_cleanup_scanner(manager, config)
                 scanner_task = asyncio.create_task(
-                    self._scan_uploads(scanner, config, stop_event)
+                    self._scan_tasks(
+                        scanner,
+                        cleanup_scanner,
+                        config,
+                        stop_event,
+                    )
                 )
                 stop_waiter = asyncio.create_task(stop_event.wait())
                 try:
@@ -158,8 +166,34 @@ class MaintenanceLifecycle:
             )
         return factory(manager, config.batch_size)
 
+    def _create_cleanup_scanner(self, manager, config):
+        factory = self._cleanup_scanner_factory
+        if factory is None:
+            # Test/dry lifecycle managers without a database retain their
+            # existing upload-only behavior; the owned Mongo manager always has it.
+            if not hasattr(manager, "db"):
+                return None
+            from src.config.config import settings
+            from src.repository.gridfs_cleanup_repository import (
+                GridFSCleanupRepository,
+            )
+            from src.repository.gridfs_repository import GridFSRepository
+            from src.repository.processing_repository import ProcessingRepository
+            from src.maintenance.original_cleanup_scanner import (
+                OriginalCleanupScanner,
+            )
+
+            factory = lambda owned_manager, batch_size: OriginalCleanupScanner(
+                owned_manager.db[settings.mongo_collection],
+                ProcessingRepository(owned_manager.db),
+                GridFSRepository(owned_manager.db),
+                GridFSCleanupRepository(owned_manager.db),
+                batch_size=batch_size,
+            )
+        return factory(manager, config.batch_size)
+
     @staticmethod
-    async def _scan_uploads(scanner, config, stop_event) -> None:
+    async def _scan_tasks(scanner, cleanup_scanner, config, stop_event) -> None:
         while not stop_event.is_set():
             try:
                 await asyncio.wait_for(
@@ -175,6 +209,23 @@ class MaintenanceLifecycle:
                     "Maintenance upload scan failed: exception_type=%s",
                     type(error).__name__,
                 )
+
+            if cleanup_scanner is not None and not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(
+                        cleanup_scanner.scan_batch(),
+                        timeout=config.operation_timeout_seconds,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("Maintenance original cleanup scan timed out")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    logger.warning(
+                        "Maintenance original cleanup scan failed: "
+                        "exception_type=%s",
+                        type(error).__name__,
+                    )
 
             if stop_event.is_set():
                 return
