@@ -7,18 +7,24 @@ rename to a valid-backup name, or retain archives.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import json
 import os
 import re
 import secrets
+import shutil
 import stat
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import unquote
 
-from src.maintenance.offline_maintenance import OfflineWindow, Phase
+from src.maintenance.offline_maintenance import OfflineWindow, Phase, read_journal
 
 _COLLECTION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 _DATABASE_RE = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
@@ -448,6 +454,7 @@ class TemporaryMongoDump:
                 if not output.closed:
                     output.close()
 
+
     def _validate_directory(self) -> Path:
         try:
             info = self.temporary_directory.lstat()
@@ -541,3 +548,235 @@ def _sanitize_diagnostic(raw: bytes, uri: str) -> str:
     text = _PASSWORD_RE.sub(r"\1\2[redacted]", text)
     text = re.sub(r"(?i)(?:/tmp/)?pdf-mongodump-[A-Za-z0-9_-]+\.yaml", "[redacted config]", text)
     return " ".join(text.split())[:_MAX_ERROR_DETAIL]
+
+class ArchiveVerifier(Protocol):
+    """Injected archive reader; implementations may wrap mongorestore --dryRun."""
+
+    def verify(self, archive: Path) -> object: ...
+
+
+class BackupVerificationError(BackupDumpError):
+    pass
+
+
+class DockerMongoRestoreVerifier:
+    """Run mongorestore dryRun against an isolated, disposable local MongoDB."""
+
+    _SCRIPT = r"""
+set -eu
+umask 077
+IFS= read -r user
+IFS= read -r pass
+version=$(mongorestore --version)
+case "$version" in *"$EXPECTED_TOOLS_VERSION"*) ;; *) exit 78 ;; esac
+mkdir -p /tmp/verify-db
+mongod --dbpath /tmp/verify-db --bind_ip 127.0.0.1 --auth \
+  --fork --logpath /tmp/verify-mongo.log >/dev/null
+printf 'db.getSiblingDB("admin").createUser({user:"%s",pwd:"%s",roles:[{role:"root",db:"admin"}]})\n' \
+  "$user" "$pass" > /tmp/create-user.js
+mongosh --quiet --host 127.0.0.1 /tmp/create-user.js >/dev/null
+printf 'uri: "mongodb://%s:%s@127.0.0.1:27017/?authSource=admin"\n' \
+  "$user" "$pass" > /tmp/restore-config.yaml
+mongorestore --config=/tmp/restore-config.yaml \
+  --archive=/backup/archive --dryRun --verbose
+"""
+
+    def __init__(
+        self,
+        *,
+        image: str = "mongo:8.0.38",
+        docker: str = "docker",
+        tools_version: str = _EXPECTED_TOOLS_VERSION,
+        timeout_seconds: float = 120,
+        execute=None,
+    ):
+        self.image = image
+        self.docker = docker
+        self.tools_version = tools_version
+        self.timeout_seconds = timeout_seconds
+        self.execute = execute or subprocess.run
+        self.last_output = ""
+
+    def verify(self, archive: Path) -> bool:
+        username = secrets.token_hex(12)
+        password = secrets.token_hex(24)
+        command = [
+            self.docker, "run", "--rm", "-i", "--network", "none",
+            "--mount", f"type=bind,source={archive.resolve()},target=/backup/archive,readonly",
+            "--env", f"EXPECTED_TOOLS_VERSION={self.tools_version}",
+            self.image, "sh", "-c", self._SCRIPT,
+        ]
+        try:
+            result = self.execute(
+                command,
+                input=f"{username}\n{password}\n",
+                text=True,
+                capture_output=True,
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        self.last_output = (result.stdout or "") + (result.stderr or "")
+        return result.returncode == 0
+
+
+class AtomicBackupPublisher:
+    """Verify a successful temporary dump and atomically publish its directory.
+
+    The verifier is deliberately mandatory: mongorestore dryRun is a useful
+    compatibility/readability check, not a proof that every payload is intact.
+    """
+
+    def __init__(
+        self,
+        destination_directory: str | Path,
+        verifier: ArchiveVerifier,
+        *,
+        mongo_version: str,
+        journal_path: str | Path,
+        tools_version: str = _EXPECTED_TOOLS_VERSION,
+        clock=None,
+    ):
+        self.destination_directory = Path(destination_directory)
+        self.verifier = verifier
+        self.mongo_version = mongo_version
+        self.journal_path = Path(journal_path)
+        self.tools_version = tools_version
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+
+    async def publish(
+        self,
+        archive: str | Path,
+        *,
+        request: DumpRequest,
+        run_id: str,
+        dump_succeeded: bool,
+        expected_sha256: str | None = None,
+    ) -> Path:
+        source = Path(archive)
+        info = source.lstat()
+        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            raise BackupVerificationError("temporary archive must be a regular file")
+        if info.st_size <= 0:
+            raise BackupVerificationError("temporary archive is empty")
+        if not source.name.endswith(".archive.tmp") or not dump_succeeded:
+            raise BackupVerificationError("archive is not associated with a successful dump")
+        completion = next(
+            (
+                record for record in reversed(read_journal(self.journal_path))
+                if record.get("event") == "backup_dump_completed"
+                and record.get("run_id") == run_id
+                and record.get("temporary_name") == source.name
+            ),
+            None,
+        )
+        if (
+            completion is None
+            or completion.get("database") != request.database
+            or completion.get("collections") != list(request.collections)
+            or completion.get("bytes_written") != info.st_size
+        ):
+            raise BackupVerificationError(
+                "no matching durable successful dump record"
+            )
+        target_dir = self.destination_directory
+        target_info = target_dir.lstat()
+        if not stat.S_ISDIR(target_info.st_mode) or stat.S_ISLNK(target_info.st_mode):
+            raise BackupVerificationError("backup destination must be a real directory")
+        if source.stat().st_dev != target_dir.stat().st_dev:
+            raise BackupVerificationError("temporary archive and destination must share a filesystem")
+
+        digest = hashlib.sha256()
+        with source.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(_CHUNK_SIZE), b""):
+                digest.update(chunk)
+        checksum = digest.hexdigest()
+        if expected_sha256 is not None and checksum != expected_sha256:
+            raise BackupVerificationError("archive checksum does not match expected SHA-256")
+
+        validation = self.verifier.verify(source)
+        if inspect.isawaitable(validation):
+            validation = await validation
+        if validation is not True:
+            raise BackupVerificationError("archive verifier rejected the archive")
+
+        run_token = re.sub(r"[^A-Za-z0-9_.-]", "_", run_id)
+        if not run_token or run_token != run_id:
+            raise BackupVerificationError("run_id is invalid")
+        stamp = self.clock().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        final_name = f"backup-{stamp.replace(':', '').replace('-', '')}-{run_token}"
+        stage = target_dir / f".{final_name}.{secrets.token_hex(8)}.tmp"
+        final = target_dir / final_name
+        stage.mkdir(mode=0o700)
+        try:
+            if os.name == "posix":
+                stage.chmod(0o700)
+            staged_archive = stage / "archive.archive"
+            archive_fd = os.open(
+                staged_archive,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            with source.open("rb") as reader, os.fdopen(archive_fd, "wb") as writer:
+                shutil.copyfileobj(reader, writer, _CHUNK_SIZE)
+                writer.flush()
+                os.fsync(writer.fileno())
+            staged_archive.chmod(0o600)
+            staged_hash = hashlib.sha256()
+            with staged_archive.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(_CHUNK_SIZE), b""):
+                    staged_hash.update(chunk)
+            if staged_hash.hexdigest() != checksum:
+                raise BackupVerificationError("staged archive checksum mismatch")
+            manifest = {
+                "created_at_utc": stamp,
+                "mongo_version": self.mongo_version,
+                "tools_version": self.tools_version,
+                "database": request.database,
+                "collections": list(request.collections),
+                "run_id": run_id,
+                "mode": "offline",
+                "size_bytes": info.st_size,
+                "sha256": checksum,
+                "validation": {"passed": True, "verifier": type(self.verifier).__name__},
+            }
+            manifest_path = stage / "manifest.json"
+            manifest_fd = os.open(
+                manifest_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            with os.fdopen(manifest_fd, "w", encoding="utf-8") as stream:
+                json.dump(manifest, stream, sort_keys=True, separators=(",", ":"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            if os.name == "posix":
+                manifest_path.chmod(0o600)
+            # Validate serialized manifest before the publication point.
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if loaded != manifest or loaded["size_bytes"] != staged_archive.stat().st_size:
+                raise BackupVerificationError("manifest validation failed")
+            if final.exists():
+                raise BackupVerificationError("backup publication target already exists")
+            _fsync_directory(stage)
+            _fsync_directory(target_dir)
+            os.replace(stage, final)
+            _fsync_directory(target_dir)
+            return final
+        except BaseException:
+            # Once renamed, publication is complete and must not be rolled back.
+            if stage.exists():
+                shutil.rmtree(stage)
+            raise
+
+
+def _fsync_directory(path: Path) -> None:
+    """Persist directory entries on Linux; no-op where directory fsync is unsupported."""
+    if not sys.platform.startswith("linux"):
+        return
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)

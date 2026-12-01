@@ -9,9 +9,12 @@ import pytest
 
 from src.maintenance.backup_dump import (
     BackupDumpFailed,
+    BackupVerificationError,
+    AtomicBackupPublisher,
     BackupDumpTimeout,
     BackupToolIncompatible,
     BackupToolUnavailable,
+    DockerMongoRestoreVerifier,
     DockerExecMongoDumpRunner,
     DumpRequest,
     TemporaryMongoDump,
@@ -29,6 +32,253 @@ REQUEST = DumpRequest(
     database="isolation_lab",
     collections=("processed_pdfs", "fs.files", "fs.chunks"),
 )
+
+
+class AcceptArchive:
+    def verify(self, archive):
+        return archive.stat().st_size > 0
+
+
+def test_docker_restore_verifier_uses_isolated_dryrun_and_protected_input(tmp_path):
+    archive = tmp_path / "backup.archive"
+    archive.write_bytes(b"archive")
+    calls = []
+
+    def execute(command, **kwargs):
+        calls.append((command, kwargs))
+        return __import__("subprocess").CompletedProcess(
+            command, 0, stdout="namespace list", stderr=""
+        )
+
+    verifier = DockerMongoRestoreVerifier(execute=execute)
+    assert verifier.verify(archive) is True
+    command, kwargs = calls[0]
+    assert command[:5] == ["docker", "run", "--rm", "-i", "--network"]
+    assert "none" in command
+    assert "--dryRun" in command[-1]
+    assert "--verbose" in command[-1]
+    assert "--archive=/backup/archive" in command[-1]
+    assert kwargs["input"].count("\n") == 2
+    assert kwargs["input"] not in " ".join(command)
+    assert "mongodb://user:password@" not in " ".join(command)
+
+
+def test_docker_restore_verifier_rejects_nonzero_exit(tmp_path):
+    archive = tmp_path / "bad.archive"
+    archive.write_bytes(b"invalid")
+    verifier = DockerMongoRestoreVerifier(
+        execute=lambda *_args, **_kwargs: __import__("subprocess").CompletedProcess(
+            [], 1, stdout="", stderr="archive corrupt"
+        )
+    )
+    assert verifier.verify(archive) is False
+
+
+def record_completed_dump(journal_path, archive, run_id="run", request=REQUEST):
+    journal = DurableJournal(journal_path)
+    journal.append(
+        run_id,
+        Phase.BACKUP,
+        "backup_dump_completed",
+        database=request.database,
+        collections=list(request.collections),
+        bytes_written=archive.stat().st_size,
+        temporary_name=archive.name,
+    )
+
+
+def make_publisher(archive, destination, verifier, mongo_version, run_id="run"):
+    journal_path = archive.parent / "journal.jsonl"
+    record_completed_dump(journal_path, archive, run_id=run_id)
+    return AtomicBackupPublisher(
+        destination,
+        verifier,
+        mongo_version=mongo_version,
+        journal_path=journal_path,
+    )
+
+
+@pytest.mark.asyncio
+async def test_publisher_requires_explicit_verifier_success_and_matching_journal(tmp_path):
+    source_dir = private_directory(tmp_path / "source")
+    destination = private_directory(tmp_path / "backups")
+    archive = source_dir / "mongo-dump-success.archive.tmp"
+    archive.write_bytes(b"payload")
+    journal_path = tmp_path / "journal.jsonl"
+    record_completed_dump(journal_path, archive)
+
+    class AmbiguousVerifier:
+        def verify(self, _archive):
+            return {"returncode": 0}
+
+    with pytest.raises(BackupVerificationError):
+        await AtomicBackupPublisher(
+            destination, AmbiguousVerifier(), mongo_version="8",
+            journal_path=journal_path,
+        ).publish(archive, request=REQUEST, run_id="run", dump_succeeded=True)
+
+    with pytest.raises(BackupVerificationError):
+        await AtomicBackupPublisher(
+            destination, AcceptArchive(), mongo_version="8",
+            journal_path=journal_path,
+        ).publish(archive, request=REQUEST, run_id="other", dump_succeeded=True)
+    assert not list(destination.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission contract")
+async def test_publisher_enforces_private_files_and_directories(tmp_path, monkeypatch):
+    source_dir = private_directory(tmp_path / "source")
+    destination = private_directory(tmp_path / "backups")
+    archive = source_dir / "mongo-dump-success.archive.tmp"
+    archive.write_bytes(b"payload")
+    journal_path = tmp_path / "journal.jsonl"
+    record_completed_dump(journal_path, archive)
+    synced_directories = []
+    monkeypatch.setattr(
+        "src.maintenance.backup_dump._fsync_directory",
+        lambda path: synced_directories.append(Path(path)),
+    )
+    old_umask = os.umask(0)
+    try:
+        published = await make_publisher(
+            archive, destination, AcceptArchive(), "8"
+        ).publish(archive, request=REQUEST, run_id="run", dump_succeeded=True)
+    finally:
+        os.umask(old_umask)
+    assert published.stat().st_mode & 0o777 == 0o700
+    assert (published / "archive.archive").stat().st_mode & 0o777 == 0o600
+    assert (published / "manifest.json").stat().st_mode & 0o777 == 0o600
+    if __import__("sys").platform.startswith("linux"):
+        assert synced_directories[0].parent == destination
+        assert synced_directories[1:] == [destination, destination]
+
+
+@pytest.mark.asyncio
+async def test_atomic_publisher_writes_manifest_and_publishes_verified_archive(tmp_path):
+    source_dir = private_directory(tmp_path / "source")
+    destination = private_directory(tmp_path / "backups")
+    archive = source_dir / "mongo-dump-success.archive.tmp"
+    archive.write_bytes(b"complete archive")
+    published = await make_publisher(
+        archive, destination, AcceptArchive(), "8.0.1", "backup-test-run"
+    ).publish(
+        archive,
+        request=REQUEST,
+        run_id="backup-test-run",
+        dump_succeeded=True,
+    )
+    manifest = __import__("json").loads((published / "manifest.json").read_text())
+    assert (published / "archive.archive").read_bytes() == archive.read_bytes()
+    assert manifest["sha256"] == __import__("hashlib").sha256(archive.read_bytes()).hexdigest()
+    assert manifest["size_bytes"] == archive.stat().st_size
+    assert manifest["mode"] == "offline"
+    assert manifest["collections"] == list(REQUEST.collections)
+    assert manifest["validation"]["passed"] is True
+    assert not list(destination.glob("*.tmp"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["checksum", "verifier", "unsuccessful", "empty"])
+async def test_atomic_publisher_rejects_invalid_dump_without_touching_previous(
+    tmp_path, failure
+):
+    source_dir = private_directory(tmp_path / "source")
+    destination = private_directory(tmp_path / "backups")
+    previous = destination / "previous"
+    previous.mkdir()
+    (previous / "keep").write_text("unchanged")
+    archive = source_dir / "mongo-dump-failure.archive.tmp"
+    archive.write_bytes(b"" if failure == "empty" else b"truncated")
+
+    class RejectArchive:
+        def verify(self, _archive):
+            return False
+
+    publisher = make_publisher(
+        archive, destination,
+        RejectArchive() if failure == "verifier" else AcceptArchive(),
+        "8.0.1",
+    )
+    kwargs = {"dump_succeeded": failure != "unsuccessful"}
+    if failure == "checksum":
+        kwargs["expected_sha256"] = "0" * 64
+    with pytest.raises(BackupVerificationError):
+        await publisher.publish(
+            archive, request=REQUEST, run_id="run", **kwargs
+        )
+    assert (previous / "keep").read_text() == "unchanged"
+    assert list(destination.iterdir()) == [previous]
+
+
+@pytest.mark.asyncio
+async def test_atomic_publisher_leaves_source_and_old_backup_on_prepublication_manifest_failure(
+    tmp_path, monkeypatch
+):
+    source_dir = private_directory(tmp_path / "source")
+    destination = private_directory(tmp_path / "backups")
+    old = destination / "old"
+    old.mkdir()
+    archive = source_dir / "mongo-dump-success.archive.tmp"
+    archive.write_bytes(b"valid")
+    publisher = make_publisher(archive, destination, AcceptArchive(), "8")
+    original_dump = __import__("json").dump
+
+    def invalid_manifest(*_args, **_kwargs):
+        raise OSError("interrupted before rename")
+
+    monkeypatch.setattr("src.maintenance.backup_dump.json.dump", invalid_manifest)
+    with pytest.raises(OSError):
+        await publisher.publish(
+            archive, request=REQUEST, run_id="run", dump_succeeded=True
+        )
+    assert archive.read_bytes() == b"valid"
+    assert list(destination.iterdir()) == [old]
+    monkeypatch.setattr("src.maintenance.backup_dump.json.dump", original_dump)
+
+
+@pytest.mark.asyncio
+async def test_atomic_publisher_rejects_invalid_serialized_manifest(tmp_path, monkeypatch):
+    source_dir = private_directory(tmp_path / "source")
+    destination = private_directory(tmp_path / "backups")
+    archive = source_dir / "mongo-dump-success.archive.tmp"
+    archive.write_bytes(b"valid")
+    original_loads = __import__("json").loads
+
+    def invalid_manifest(text, *args, **kwargs):
+        result = original_loads(text, *args, **kwargs)
+        return {} if "created_at_utc" in result else result
+
+    monkeypatch.setattr("src.maintenance.backup_dump.json.loads", invalid_manifest)
+    with pytest.raises(BackupVerificationError, match="manifest"):
+        await make_publisher(
+            archive, destination, AcceptArchive(), "8"
+        ).publish(archive, request=REQUEST, run_id="run", dump_succeeded=True)
+    assert archive.read_bytes() == b"valid"
+    assert not list(destination.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_interruption_after_atomic_rename_keeps_published_backup(tmp_path, monkeypatch):
+    source_dir = private_directory(tmp_path / "source")
+    destination = private_directory(tmp_path / "backups")
+    archive = source_dir / "mongo-dump-success.archive.tmp"
+    archive.write_bytes(b"valid")
+    replace = __import__("os").replace
+
+    def rename_then_interrupt(src, dst):
+        replace(src, dst)
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr("src.maintenance.backup_dump.os.replace", rename_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        await make_publisher(
+            archive, destination, AcceptArchive(), "8"
+        ).publish(archive, request=REQUEST, run_id="run", dump_succeeded=True)
+    published = list(destination.iterdir())
+    assert len(published) == 1
+    assert (published[0] / "manifest.json").is_file()
+    assert (published[0] / "archive.archive").read_bytes() == b"valid"
 
 
 class FakeWindow:

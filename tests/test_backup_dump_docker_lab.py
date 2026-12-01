@@ -17,7 +17,10 @@ from bson import ObjectId
 
 from src.maintenance.backup_dump import (
     BackupDumpFailed,
+    BackupVerificationError,
+    AtomicBackupPublisher,
     DockerExecMongoDumpRunner,
+    DockerMongoRestoreVerifier,
     DumpRequest,
     TemporaryMongoDump,
 )
@@ -55,6 +58,24 @@ def test_real_mongodump_runs_with_backup_identity_inside_exclusive_window():
     docker = lab.Docker(project, env)
     owns_project = False
     try:
+        tools = subprocess.run(
+            [
+                "docker", "run", "--pull=never", "--rm", "mongo:8.0.38",
+                "mongorestore", "--version",
+            ],
+            env=env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert tools.returncode == 0, (
+            "existing mongo:8.0.38 image does not provide mongorestore: "
+            + tools.stderr[-400:]
+        )
+        assert "100.20.1" in tools.stdout
         lab._assert_no_name_collision(project)
         docker.run("config", "--quiet")
         owns_project = True
@@ -84,6 +105,8 @@ def test_real_mongodump_runs_with_backup_identity_inside_exclusive_window():
             archive_dir = Path(temp_dir) / "archives"
             state_dir.mkdir(mode=0o700)
             archive_dir.mkdir(mode=0o700)
+            published_dir = Path(temp_dir) / "published"
+            published_dir.mkdir(mode=0o700)
             journal_path = state_dir / "journal.jsonl"
             controller = OfflineMaintenance(
                 DockerOfflineAdapter(adapter),
@@ -171,8 +194,83 @@ def test_real_mongodump_runs_with_backup_identity_inside_exclusive_window():
                     contents = archive.read_bytes()
                     for collection in collections:
                         assert collection.encode() in contents
+                    tool_version = "100.20.1"
+                    mongo_version_output = docker.exec("mongo", "mongod", "--version")
+                    mongo_version = next(
+                        line.split("v", 1)[1].strip()
+                        for line in mongo_version_output.splitlines()
+                        if line.startswith("db version v")
+                    )
+                    verifier = DockerMongoRestoreVerifier(
+                        image="mongo:8.0.38", tools_version=tool_version
+                    )
+                    publisher = AtomicBackupPublisher(
+                        published_dir,
+                        verifier,
+                        mongo_version=mongo_version,
+                        tools_version=tool_version,
+                        journal_path=journal_path,
+                    )
+                    valid_backup = await publisher.publish(
+                        archive,
+                        request=request,
+                        run_id=window.run_id,
+                        dump_succeeded=True,
+                    )
+                    manifest = json.loads(
+                        (valid_backup / "manifest.json").read_text()
+                    )
+                    checksum = __import__("hashlib").sha256(contents).hexdigest()
+                    assert manifest["sha256"] == checksum
+                    assert manifest["size_bytes"] == len(contents)
+                    assert manifest["validation"]["passed"] is True
+                    assert manifest["mongo_version"] == mongo_version
+                    for namespace in collections:
+                        assert namespace.encode() in contents
+
+                    invalid_archive = archive_dir / "mongo-dump-invalid.archive.tmp"
+                    invalid_archive.write_bytes(b"not a MongoDB archive")
+                    window.journal.append(
+                        window.run_id,
+                        Phase.BACKUP,
+                        "backup_dump_completed",
+                        database=request.database,
+                        collections=list(request.collections),
+                        bytes_written=invalid_archive.stat().st_size,
+                        temporary_name=invalid_archive.name,
+                    )
+                    with pytest.raises(BackupVerificationError):
+                        await publisher.publish(
+                            invalid_archive,
+                            request=request,
+                            run_id=window.run_id,
+                            dump_succeeded=True,
+                        )
+                    assert len(list(published_dir.iterdir())) == 1
                     await window.assert_active()
-                    assert len(list(archive_dir.glob("mongo-dump-*"))) == 1
+                    assert len(list(archive_dir.glob("mongo-dump-*"))) == 2
+                    evidence_path = Path("/var/tmp") / (
+                        f"pdfcrud-stage6-6.13.2-{project}.json"
+                    )
+                    evidence = {
+                        "result": "passed",
+                        "tools_version": tool_version,
+                        "mongo_version": mongo_version,
+                        "archive_size_bytes": len(contents),
+                        "sha256": checksum,
+                        "namespaces": list(collections),
+                        "dry_run": "passed",
+                        "invalid_archive": "rejected",
+                        "manifest": manifest,
+                    }
+                    descriptor = os.open(
+                        evidence_path,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600,
+                    )
+                    with os.fdopen(descriptor, "w", encoding="utf-8") as evidence_file:
+                        json.dump(evidence, evidence_file, sort_keys=True, indent=2)
+                    print(f"Sanitized integration evidence: {evidence_path}")
                 finally:
                     await window.close()
 
@@ -186,6 +284,7 @@ def test_real_mongodump_runs_with_backup_identity_inside_exclusive_window():
                 "backup_dump_started",
                 "backup_dump_failed",
                 "backup_dump_started",
+                "backup_dump_completed",
                 "backup_dump_completed",
             ]
             assert len({row["run_id"] for row in records}) == 1
