@@ -4,11 +4,14 @@
 
 `preflight → network_quarantined → writers_drained → mongo_recovered → complete/aborted`
 
-`reconcile` and `backup` are named protocol phases only; this component does not
-implement either operation. Every adapter result must name exactly the requested
-known operation. Evidence flags and required detail fields are strict booleans;
-precondition evidence is bound to the phase being checked, and the connection
-census must explicitly report `unexpected_connections: false`.
+`backup` remains unimplemented. The independent 6.10 module now contains a
+bounded read-only inventory and individually callable reconciliation
+components, but neither is imported by an API, CLI, maintenance lifecycle, or
+other operational entrypoint. They do not provide an active production window.
+Every 6.9 adapter result must name exactly the requested known operation.
+Evidence flags and required detail fields are strict booleans; precondition
+evidence is bound to the phase being checked, and the connection census must
+explicitly report `unexpected_connections: false`.
 
 The production gate is **unconditionally closed in this unit**. The result
 always has `safe_to_mutate=False`, and no authorization/capability is returned.
@@ -31,7 +34,65 @@ must execute through an active window that:
   ambiguous result. No authorization remains usable after lock release.
 
 This is a contract only; this unit does not implement those actions or issue the
-window capability.
+window capability. 6.10's action component accepts this contract only as an
+injected dependency for isolated fixture testing; no production implementation
+is present and no simulated/fake window can be selected by configuration or an
+entrypoint.
+
+## 6.10 inventory and internal action components
+
+`OfflineInventoryScanner` scans bounded keyset batches from `documents`,
+`fs.files`, and `fs.chunks`, and reuses the upload-integrity and completed
+cleanup inspectors and bounded incremental GridFS hashing from 6.7/6.8. BSON
+dates are compared as UTC millisecond timestamps, and BSON integer widths are
+accepted without treating booleans as integers. Its report classifies active uploads, complete
+recoverable originals, identifiable short partials, ambiguous writes, uploading
+reservations without a file, completed cleanup pending (including confirmed
+physical absence awaiting metadata confirmation), unreferenced files, chunks
+without file metadata, shared references, and failed/historical/unknown
+records. Each item includes a deterministic candidate ID/identity hash; raw
+Mongo IDs, owner/fencing values, and checksums are not rendered in the report.
+Completed-original candidates bind the observed GridFS file ID, length,
+metadata, and upload date. An absence-only candidate may confirm continued
+absence but cannot authorize deleting a file that reappears.
+Inventory does not write to MongoDB or GridFS.
+
+`OfflineReconciler` exposes individual internal operations only for:
+
+- associating a complete file after exact document/file metadata, owner/fencing,
+  length, checksum, stable identity and current ownership checks; it uses the
+  repository's atomic ownership acquisition and conditional finalization;
+- deleting an identifiable partial only after exact identity, expired upload
+  lease and no document reference are revalidated, then verifying both
+  `fs.files` and `fs.chunks` are absent; the `uploading` reservation remains; or
+- cleaning a completed original only after revalidating its completion cycle,
+  file identity and non-shared references, verifying physical absence, and
+  conditionally confirming cleanup in the document.
+
+Every mutating sub-operation journals a candidate-hash intent before invoking
+Mongo/GridFS and a separate observed outcome after it. A failed intent write
+prevents the mutation. Lost acknowledgements are resolved only by fresh reads;
+unresolved outcomes remain ambiguous. After a process restart, unmatched intent
+is never replayed: a new inventory and individual operator approval are
+required. In particular, a completed cleanup whose file/chunks are already
+absent but whose document marker is still pending is inventoried for
+confirmation, without deleting again.
+
+Reservations `uploading` with no file are preserved for a POST with the same
+checksum. Failed, shared, ambiguous, unreferenced, and historical/unknown
+artifacts are preserved; no action is defined for those classes. A short,
+identity-matching file is only a partial candidate, not proof that its writer
+has ceased. These classifications/actions do not demonstrate the effective
+writer isolation required by 6.9.1.
+
+The action tests use isolated fake collections/repositories for race and
+acknowledgement faults, plus disposable records in `pdf_database_test` with real
+MongoDB/GridFS repositories for association, partial deletion, cleanup,
+millisecond BSON timestamps and references. Their injected window remains a
+test double; this does not provide production authorization or verified writer
+exclusion. Until 6.9.1 and the active exclusive-window integration are accepted,
+do not invoke these internal mutators against an operational database. No
+`reconcile-offline` command or runtime wiring is added.
 
 ## Adapter contract still required from infrastructure (6.9.1)
 

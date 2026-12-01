@@ -317,8 +317,18 @@ class UploadCandidateScanner:
         if not isinstance(lease, datetime):
             return ambiguous("invalid_upload_lease")
         # BSON Date is UTC; PyMongo may decode it as naive depending on client codec.
-        if lease.tzinfo is None:
+        if lease.tzinfo is None or lease.utcoffset() is None:
             lease = lease.replace(tzinfo=timezone.utc)
+        else:
+            lease = lease.astimezone(timezone.utc)
+        lease = lease.replace(microsecond=(lease.microsecond // 1000) * 1000)
+        if now.tzinfo is None or now.utcoffset() is None:
+            now = now.replace(tzinfo=timezone.utc)
+        else:
+            now = now.astimezone(timezone.utc)
+        now = now.replace(
+            microsecond=(now.microsecond // 1000) * 1000
+        )
 
         file_id = document.get("file_id")
         if file_id is not None:
@@ -345,13 +355,15 @@ class UploadCandidateScanner:
                 )
             ):
                 return ambiguous("gridfs_identity_mismatch")
-            if getattr(info, "length", None) != size_bytes:
+            if (
+                isinstance(getattr(info, "length", None), bool)
+                or not isinstance(getattr(info, "length", None), int)
+                or getattr(info, "length", None) != size_bytes
+            ):
                 return ambiguous("gridfs_length_mismatch")
             # Even matching metadata does not prove that a GridFS write ceased.
             return ambiguous("file_reference_on_uploading_document")
 
-        if lease.utcoffset() != timezone.utc.utcoffset(now):
-            return ambiguous("non_utc_upload_lease")
         if lease >= now:
             return UploadCandidate(
                 CandidateClassification.ACTIVE,
