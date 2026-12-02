@@ -48,48 +48,64 @@ class BackupScheduler:
         self._running = False
 
     async def run_once(self, publish_backup, *, window=None):
-        """Run publish then retention under both in-process and OS-wide locks."""
+        """Publish and retain under the shared window or scheduler-owned lock."""
         if self._running:
             raise RuntimeError("backup run is already running")
-        if (
-            window is not None
-            and self.lock_path.resolve() == window.operator_lock_path.resolve()
+        if window is not None and (
+            self.lock_path.resolve() != window.operator_lock_path.resolve()
         ):
-            raise ValueError("scheduler and offline window must not acquire the same lock")
+            raise ValueError("backup window must own the configured operator lock")
         self._running = True
         try:
-            lock = FileOperatorLock(self.lock_path)
-            lock.acquire()
-            try:
-                self._validate_destination()
-                if window is not None:
-                    await window.assert_active()
-                existing = {item.resolve() for item in self.destination.iterdir()}
-                remaining = self._check_temporary_usage()
-                if "max_archive_bytes" not in inspect.signature(publish_backup).parameters:
-                    raise TypeError(
-                        "publisher callback must accept max_archive_bytes for incremental enforcement"
-                    )
-                published = publish_backup(max_archive_bytes=remaining)
-                if hasattr(published, "__await__"):
-                    published = await published
-                if window is not None:
-                    await window.assert_active()
-                if published is None:
-                    raise ValueError("publisher did not return a newly published backup")
-                published = Path(published)
-                if published.resolve() in existing:
-                    raise ValueError("publisher callback did not publish a new backup")
-                self._valid_backup(published)
-                self._retain_seven()
-                return published
-            except BaseException as error:
-                self.alert(f"backup run failed: {type(error).__name__}")
-                raise
-            finally:
-                lock.release()
+            if window is None:
+                lock = FileOperatorLock(self.lock_path)
+                lock.acquire()
+                try:
+                    return await self._run_under_lock(publish_backup, window=None)
+                finally:
+                    lock.release()
+            async with window.exclusive_operation("backup") as authorization:
+                return await self._run_under_lock(
+                    publish_backup, window=window, authorization=authorization
+                )
         finally:
             self._running = False
+
+    async def _run_under_lock(self, publish_backup, *, window, authorization=None):
+        try:
+            self._validate_destination()
+            if window is not None:
+                await authorization.assert_active()
+            existing = {item.resolve() for item in self.destination.iterdir()}
+            remaining = self._check_temporary_usage()
+            parameters = inspect.signature(publish_backup).parameters
+            if "max_archive_bytes" not in parameters:
+                raise TypeError(
+                    "publisher callback must accept max_archive_bytes for incremental enforcement"
+                )
+            kwargs = {"max_archive_bytes": remaining}
+            if authorization is not None:
+                if "authorization" not in parameters:
+                    raise TypeError("window-bound publisher must accept authorization")
+                kwargs["authorization"] = authorization
+            published = publish_backup(**kwargs)
+            if hasattr(published, "__await__"):
+                published = await published
+            if window is not None:
+                await authorization.assert_active()
+            if published is None:
+                raise ValueError("publisher did not return a newly published backup")
+            published = Path(published)
+            if published.resolve() in existing:
+                raise ValueError("publisher callback did not publish a new backup")
+            self._valid_backup(published)
+            if window is not None:
+                await authorization.assert_active()
+            self._retain_seven()
+            return published
+        except BaseException as error:
+            self.alert(f"backup run failed: {type(error).__name__}")
+            raise
 
     async def run_daily(self, publish_backup):
         """Opt-in daily loop; scheduling is never enabled implicitly."""

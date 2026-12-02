@@ -365,13 +365,14 @@ async def test_composes_real_window_dump_publisher_and_scheduler_without_double_
         clock=lambda: datetime(2026, 2, 1, tzinfo=timezone.utc),
     )
     scheduler = BackupScheduler(
-        destination, tmp_path / "scheduler.lock",
+        destination, lock_path,
         temporary_directory=source, temporary_limit_bytes=1024,
     )
 
-    async def publish(*, max_archive_bytes):
+    async def publish(*, max_archive_bytes, authorization):
         archive = await dumper.dump(
-            window, request, max_archive_bytes=max_archive_bytes
+            window, request, max_archive_bytes=max_archive_bytes,
+            authorization=authorization,
         )
         return await publisher.publish(
             archive, request=request, run_id=run_id, dump_succeeded=True
@@ -379,9 +380,9 @@ async def test_composes_real_window_dump_publisher_and_scheduler_without_double_
 
     try:
         conflicting = BackupScheduler(
-            destination, lock_path, temporary_directory=source
+            destination, tmp_path / "different.lock", temporary_directory=source
         )
-        with pytest.raises(ValueError, match="same lock"):
+        with pytest.raises(ValueError, match="configured operator lock"):
             await conflicting.run_once(publish, window=window)
         await window.assert_active()
         published = await scheduler.run_once(publish, window=window)

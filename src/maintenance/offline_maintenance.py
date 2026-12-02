@@ -8,6 +8,7 @@ is disabled and no adapter (including a fake) can grant ``safe_to_mutate``.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import json
 import math
@@ -153,6 +154,32 @@ class OfflineWindow:
     def serialize_actions(self):
         """Return the window-scoped lock used to serialize reconciliation."""
         return self._action_lock
+
+    @asynccontextmanager
+    async def exclusive_operation(self, operation: str):
+        """Serialize a critical operation under this window's already-held lock."""
+        if operation not in {"backup", "reconcile", "restore_validation"}:
+            raise ProtocolError("unsupported exclusive window operation")
+        self._assert_local_active()
+        self._lock.assert_owned()
+        async with self._action_lock:
+            await self.assert_active()
+            lease = _WindowOperationLease(self, operation)
+            try:
+                yield lease
+            finally:
+                lease._active = False
+                await self.assert_active()
+
+    def _validate_operation_lease(self, lease, operation: str) -> None:
+        if (
+            not isinstance(lease, _WindowOperationLease)
+            or lease._window is not self
+            or lease.operation != operation
+            or lease._active is not True
+        ):
+            raise ProtocolError("a valid exclusive window operation lease is required")
+
 
     def bind_mongo_endpoint(self, evidence: Evidence) -> None:
         """Pin the verified public endpoint for this ephemeral authorization."""
@@ -683,6 +710,19 @@ def read_journal(path: str | Path) -> list[dict[str, Any]]:
     except Exception as error:
         raise JournalCorrupt("journal cannot be parsed or is incomplete") from error
     return records
+
+
+class _WindowOperationLease:
+    """Unforgeable-by-construction capability scoped to an active operation."""
+
+    def __init__(self, window: OfflineWindow, operation: str):
+        self._window = window
+        self.operation = operation
+        self._active = True
+
+    async def assert_active(self) -> None:
+        self._window._validate_operation_lease(self, self.operation)
+        await self._window.assert_active()
 
 
 class OfflineMaintenance:

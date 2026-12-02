@@ -7,6 +7,7 @@ rename to a valid-backup name, or retain archives.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import inspect
 import json
@@ -24,7 +25,9 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import unquote
 
-from src.maintenance.offline_maintenance import OfflineWindow, Phase, read_journal
+from src.maintenance.offline_maintenance import (
+    OfflineWindow, Phase, ProtocolError, read_journal,
+)
 
 _COLLECTION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 _DATABASE_RE = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
@@ -306,6 +309,19 @@ class _DockerExecDumpProcess:
         return self._process.returncode is not None
 
 
+@asynccontextmanager
+async def _backup_operation(window: OfflineWindow, authorization):
+    if authorization is None:
+        async with window.serialize_actions():
+            await window.assert_active()
+            yield
+        return
+    if getattr(authorization, "operation", None) != "backup":
+        raise ProtocolError("backup requires an exclusive backup window lease")
+    await authorization.assert_active()
+    yield
+
+
 class TemporaryMongoDump:
     """Dump selected collections to an unpublished, owner-private temporary file."""
 
@@ -340,6 +356,7 @@ class TemporaryMongoDump:
         request: DumpRequest,
         *,
         max_archive_bytes: int | None = None,
+        authorization=None,
     ) -> Path:
         byte_limit = (
             self.max_archive_bytes
@@ -353,8 +370,7 @@ class TemporaryMongoDump:
         ):
             raise ValueError("maximum archive size must be a positive integer")
         directory = self._validate_directory()
-        action_lock = window.serialize_actions()
-        async with action_lock:
+        async with _backup_operation(window, authorization):
             await window.assert_active()
             operation_deadline = min(
                 time.monotonic() + self.timeout_seconds,
