@@ -101,26 +101,44 @@ class OfflineRuntimeContext:
 def _require_endpoint_evidence(
     evidence: Evidence, *, config: OfflineRuntimeConfig
 ) -> str:
-    """Require B's forthcoming public evidence to bind address and identity."""
+    """Validate the public infrastructure endpoint contract before connecting."""
     if (
         not isinstance(evidence, Evidence)
         or evidence.operation != "probe_offline_allowed"
         or evidence.verified is not True
         or evidence.simulated is not False
         or evidence.details.get("connection_allowed") is not True
-        or evidence.details.get("mongo_identity") != config.mongo_identity
     ):
         raise ProtocolError(
-            "offline Mongo endpoint evidence is absent, simulated, or lacks "
-            "the configured instance identity"
+            "offline Mongo endpoint evidence is absent, simulated, or unverified"
         )
-    address = evidence.details.get("mongo_ip")
-    if not isinstance(address, str):
-        raise ProtocolError("offline Mongo endpoint evidence has no IP address")
+    endpoint = evidence.details.get("mongo_endpoint")
+    required = {
+        "host", "port", "container_id", "project", "network", "network_name",
+        "network_id", "volume", "volume_driver", "volume_scope",
+    }
+    if not isinstance(endpoint, dict) or set(endpoint) != required:
+        raise ProtocolError("offline Mongo endpoint evidence is incomplete")
+    address = endpoint.get("host")
     try:
-        ipaddress.ip_address(address)
-    except ValueError as error:
+        parsed_address = ipaddress.ip_address(address)
+    except (ValueError, TypeError) as error:
         raise ProtocolError("offline Mongo endpoint must be an IP literal") from error
+    if (
+        isinstance(endpoint.get("port"), bool)
+        or endpoint.get("port") != config.mongo_port
+        or config.mongo_port != 27017
+        or evidence.details.get("mongo_ip") != str(parsed_address)
+        or any(
+            not isinstance(endpoint.get(name), str) or not endpoint[name].strip()
+            for name in required - {"host", "port"}
+        )
+        or len(endpoint["container_id"]) != 64
+        or any(character not in "0123456789abcdef" for character in endpoint["container_id"].lower())
+        or endpoint["network_name"] != f"{endpoint['project']}_{endpoint['network']}"
+        or not endpoint["volume"].startswith(endpoint["project"] + "_")
+    ):
+        raise ProtocolError("offline Mongo endpoint does not match its public contract")
     return address
 
 
@@ -168,6 +186,7 @@ def build_offline_runtime(
             await window.assert_active()
             endpoint_evidence = await adapter.probe_offline_allowed()
             host = _require_endpoint_evidence(endpoint_evidence, config=config)
+            window.bind_mongo_endpoint(endpoint_evidence)
             await window.assert_active()
 
             client = client_factory(

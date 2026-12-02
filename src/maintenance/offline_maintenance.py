@@ -131,6 +131,7 @@ class OfflineWindow:
         self._expires_at = expires_at
         self._revoked = False
         self._action_lock = asyncio.Lock()
+        self._mongo_endpoint: dict[str, Any] | None = None
 
     @property
     def run_id(self) -> str:
@@ -153,6 +154,27 @@ class OfflineWindow:
         """Return the window-scoped lock used to serialize reconciliation."""
         return self._action_lock
 
+    def bind_mongo_endpoint(self, evidence: Evidence) -> None:
+        """Pin the verified public endpoint for this ephemeral authorization."""
+        if (
+            self._mongo_endpoint is not None
+            or not isinstance(evidence, Evidence)
+            or evidence.operation != "probe_offline_allowed"
+            or evidence.verified is not True
+            or evidence.simulated is not False
+            or evidence.details.get("connection_allowed") is not True
+            or not isinstance(evidence.details.get("mongo_endpoint"), dict)
+        ):
+            raise ProtocolError("cannot bind an absent, simulated, or duplicate Mongo endpoint")
+        self._mongo_endpoint = dict(evidence.details["mongo_endpoint"])
+
+    def _require_bound_endpoint(self, evidence: Evidence) -> None:
+        if (
+            self._mongo_endpoint is not None
+            and evidence.details.get("mongo_endpoint") != self._mongo_endpoint
+        ):
+            raise ProtocolError("offline Mongo endpoint identity changed during the window")
+
     async def assert_active(self) -> None:
         try:
             self._assert_local_active()
@@ -160,6 +182,7 @@ class OfflineWindow:
             self._assert_journal_healthy()
             evidence = await self._adapter.validate_window(operation="assert_active")
             OfflineMaintenance._require_window_evidence(evidence, "assert_active")
+            self._require_bound_endpoint(evidence)
             self._assert_local_active()
             self._lock.assert_owned()
             self._assert_journal_healthy()
@@ -189,6 +212,7 @@ class OfflineWindow:
                 operation=operation, candidate_id=candidate_id
             )
             OfflineMaintenance._require_window_evidence(evidence, operation)
+            self._require_bound_endpoint(evidence)
             self._assert_local_active()
             self._lock.assert_owned()
             self._assert_journal_healthy()

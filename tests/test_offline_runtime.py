@@ -48,8 +48,20 @@ class InfrastructureAdapter:
             "probe_offline_allowed": {
                 "connection_allowed": True,
                 "mongo_ip": "10.0.0.9",
+                "mongo_endpoint": {
+                    "host": "10.0.0.9",
+                    "port": 27017,
+                    "container_id": "a" * 64,
+                    "project": "pdf",
+                    "network": "offline",
+                    "network_name": "pdf_offline",
+                    "network_id": "network-id",
+                    "volume": "pdf_mongo",
+                    "volume_driver": "local",
+                    "volume_scope": "local",
+                } if self.include_identity else None,
                 **(
-                    {"mongo_identity": "mongo-offline"}
+                    {}
                     if self.include_identity else {}
                 ),
             },
@@ -64,6 +76,18 @@ class InfrastructureAdapter:
                 "resource_identities_valid": True,
                 "topology_valid": True,
                 "mongo_ip_current": True,
+                "mongo_endpoint": {
+                    "host": "10.0.0.9",
+                    "port": 27017,
+                    "container_id": "a" * 64,
+                    "project": "pdf",
+                    "network": "offline",
+                    "network_name": "pdf_offline",
+                    "network_id": "network-id",
+                    "volume": "pdf_mongo",
+                    "volume_driver": "local",
+                    "volume_scope": "local",
+                },
                 "writers_absent": True,
                 "restart_policies_disabled": True,
             },
@@ -193,7 +217,7 @@ def test_explicitly_configured_async_runtime_composes_with_injected_adapter(tmp_
     assert lock_record["state"] == "released"
 
 
-def test_runtime_fails_closed_when_probe_does_not_bind_mongo_identity(tmp_path):
+def test_runtime_fails_closed_when_probe_omits_public_endpoint(tmp_path):
     client_calls = []
 
     def client_factory(**kwargs):
@@ -211,7 +235,7 @@ def test_runtime_fails_closed_when_probe_does_not_bind_mongo_identity(tmp_path):
     )
 
     async def invoke():
-        with pytest.raises(ProtocolError, match="identity"):
+        with pytest.raises(ProtocolError, match="endpoint"):
             await runtime(InfrastructureAdapter(include_identity=False))
 
     asyncio.run(invoke())
