@@ -102,6 +102,32 @@ def test_restore_requires_explicit_target_backup_confirmation(tmp_path):
         restore.restore(backup, target(), confirmation="", services_stopped=True)
 
 
+def test_restore_evidence_and_journal_share_run_and_backup_identity(tmp_path):
+    from src.maintenance.offline_maintenance import read_journal
+
+    root, backup, manifest = setup_backup(tmp_path)
+    restore = make_restore(tmp_path, root)
+    chosen_target = target()
+    result = restore.restore(
+        backup, chosen_target,
+        confirmation=restore.confirmation(chosen_target, backup, manifest["sha256"]),
+        services_stopped=True,
+    )
+    evidence = json.loads(restore.evidence_path.read_text(encoding="utf-8"))
+    journal = read_journal(restore.restore_journal_path)
+    completion = next(record for record in journal
+                      if record["event"] == "restore_completed")
+    assert result["status"] == evidence["status"] == "completed"
+    assert evidence["restore_run_id"]
+    assert completion["run_id"] == evidence["restore_run_id"]
+    assert completion["target_instance_id"] == evidence["target_instance_id"] == chosen_target.instance_id
+    assert completion["database"] == evidence["database"] == chosen_target.database
+    assert completion["backup"] == evidence["backup"] == backup.name
+    assert completion["backup_sha256"] == evidence["sha256"] == manifest["sha256"]
+    assert evidence["restore_lock_path"] == str(restore.lock_path.resolve())
+    assert evidence["processing_enabled"] is False
+
+
 def test_restore_rejects_corrupt_backup_before_preflight(tmp_path):
     root, backup, _ = setup_backup(tmp_path)
     (backup / "archive.archive").write_bytes(b"tampered")

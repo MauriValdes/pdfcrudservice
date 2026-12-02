@@ -290,6 +290,8 @@ class IsolatedBackupRestore:
         record = {"status": "started", "target_instance_id": target.instance_id,
                   "database": target.database, "backup": Path(backup).name,
                   "sha256": manifest["sha256"], "started_at": started,
+                  "restore_run_id": run_id,
+                  "restore_lock_path": str(self.lock_path.resolve()),
                   "processing_enabled": False}
         try:
             self._write_evidence(record)
@@ -309,6 +311,8 @@ class IsolatedBackupRestore:
                 run_id, Phase.PREFLIGHT, "restore_completed",
                 backup=Path(backup).name,
                 target_instance_id=target.instance_id,
+                database=target.database,
+                backup_sha256=manifest["sha256"],
             )
             return record.copy()
         except BaseException as error:
