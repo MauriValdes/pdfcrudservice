@@ -242,6 +242,7 @@ def build_offline_runtime(
                 task.add_done_callback(_consume_task_result)
                 raise TimeoutError("offline runtime executor exceeded window deadline")
             value = task.result()
+            await window.assert_active()
             client.close()
             client = None
             await window.close()
@@ -267,6 +268,35 @@ def build_offline_runtime(
             raise
 
     return runtime
+
+
+def build_offline_reconciliation_runtime(
+    config: OfflineRuntimeConfig,
+    *,
+    controller_settings: OfflineSettings,
+    present: Callable[..., Awaitable[None]],
+    approve: Callable[..., Awaitable[bool]],
+    max_inventory_items: int,
+    association_lease_seconds: int,
+    client_factory: Callable[..., Any] = AsyncIOMotorClient,
+) -> Callable[[Any], Awaitable[Any]]:
+    """Compose the A2.2 workflow into the adapter callback required by B."""
+    from src.maintenance.offline_workflow import (
+        build_offline_reconciliation_executor,
+    )
+
+    executor = build_offline_reconciliation_executor(
+        present=present,
+        approve=approve,
+        max_inventory_items=max_inventory_items,
+        association_lease_seconds=association_lease_seconds,
+    )
+    return build_offline_runtime(
+        config,
+        controller_settings=controller_settings,
+        executor=executor,
+        client_factory=client_factory,
+    )
 
 
 def _consume_task_result(task: asyncio.Task) -> None:

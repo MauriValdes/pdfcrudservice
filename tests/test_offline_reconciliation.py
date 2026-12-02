@@ -421,6 +421,43 @@ async def test_inventory_is_bounded_and_checksum_mismatch_is_ambiguous():
 
 
 @pytest.mark.asyncio
+async def test_scan_all_collects_complete_inventory_with_bounded_pages():
+    entries = [_upload() for _ in range(5)]
+    system = _system(
+        [entry[0] for entry in entries],
+        [entry[1] for entry in entries],
+        [entry[2] for entry in entries],
+        batch_size=2,
+    )
+    scanner = system[4]
+
+    report = await scanner.scan_all(max_items=10)
+
+    assert report.scanned_documents == 5
+    assert report.scanned_files == 5
+    assert report.scanned_chunks == 5
+    assert len(report.items) == 5
+    assert all(scanner._issued.get(item.candidate_id) is item for item in report.items)
+    assert not system[0].writes and not system[1].deletes
+
+
+@pytest.mark.asyncio
+async def test_scan_all_rejects_candidate_limit_before_any_mutation():
+    entries = [_upload() for _ in range(3)]
+    system = _system(
+        [entry[0] for entry in entries],
+        [entry[1] for entry in entries],
+        [entry[2] for entry in entries],
+        batch_size=2,
+    )
+
+    with pytest.raises(ValueError, match="max_items"):
+        await system[4].scan_all(max_items=2)
+
+    assert not system[0].writes and not system[1].deletes
+
+
+@pytest.mark.asyncio
 async def test_null_id_pagination_and_unexpected_status_types_fail_closed():
     null_doc = {"_id": None, "status": ["unexpected"], "file_id": None}
     ordinary_doc = {

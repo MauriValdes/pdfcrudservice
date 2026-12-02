@@ -291,11 +291,11 @@ def test_executor_timeout_closes_client_and_retains_lock_for_recovery(tmp_path):
         return client
 
     async def execute(_context):
-        await asyncio.sleep(1)
+        await asyncio.sleep(3)
 
     runtime = build_offline_runtime(
         runtime_config(tmp_path),
-        controller_settings=OfflineSettings(0.5, 0.1),
+        controller_settings=OfflineSettings(1, 2),
         executor=execute,
         client_factory=client_factory,
     )
@@ -308,3 +308,30 @@ def test_executor_timeout_closes_client_and_retains_lock_for_recovery(tmp_path):
     assert clients[0].closed is True
     lock_record = json.loads(runtime_config(tmp_path).lock_path.read_text().splitlines()[-1])
     assert lock_record["state"] == "recovery_required"
+
+
+def test_executor_cannot_return_success_after_revoking_window(tmp_path):
+    clients = []
+
+    def client_factory(**kwargs):
+        client = FakeClient(**kwargs)
+        clients.append(client)
+        return client
+
+    async def execute(context):
+        await context.window.revoke("test ambiguous operation")
+        return "misleading success"
+
+    runtime = build_offline_runtime(
+        runtime_config(tmp_path),
+        controller_settings=OfflineSettings(0.5, 5),
+        executor=execute,
+        client_factory=client_factory,
+    )
+
+    async def invoke():
+        with pytest.raises(ProtocolError, match="revoked"):
+            await runtime(InfrastructureAdapter())
+
+    asyncio.run(invoke())
+    assert clients[0].closed is True

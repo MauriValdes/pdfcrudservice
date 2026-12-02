@@ -174,8 +174,51 @@ class OfflineInventoryScanner:
 
     async def scan_batch(self) -> InventoryReport:
         """Read at most ``batch_size`` records from each collection; never mutate."""
+        return await self._scan_batch(restart_on_empty=True)
+
+    async def scan_all(self, *, max_items: int) -> InventoryReport:
+        """Build one complete bounded-page inventory for individual approvals."""
+        if isinstance(max_items, bool) or not isinstance(max_items, int) or max_items <= 0:
+            raise ValueError("max_items must be a positive integer")
+        self._after = {"documents": None, "files": None, "chunks": None}
+        self._has_after = {"documents": False, "files": False, "chunks": False}
+        exhausted = {"documents": False, "files": False, "chunks": False}
+        issued: dict[str, InventoryItem] = {}
+        scanned = {"documents": 0, "files": 0, "chunks": 0}
+        self._issued = {}
+
+        while True:
+            report = await self._scan_batch(
+                restart_on_empty=False,
+                exhausted=exhausted,
+            )
+            for name in scanned:
+                scanned[name] += getattr(report, f"scanned_{name}")
+            issued.update((item.candidate_id, item) for item in report.items)
+            if len(issued) > max_items:
+                raise ValueError("offline inventory exceeds max_items")
+            if not any(
+                (report.scanned_documents, report.scanned_files, report.scanned_chunks)
+            ):
+                break
+
+        self._issued = issued
+        return InventoryReport(
+            report_id=str(uuid4()),
+            generated_at=datetime.now(timezone.utc).isoformat(),
+            scanned_documents=scanned["documents"],
+            scanned_files=scanned["files"],
+            scanned_chunks=scanned["chunks"],
+            items=tuple(sorted(issued.values(), key=lambda item: item.candidate_id)),
+        )
+
+    async def _scan_batch(self, *, restart_on_empty: bool, exhausted=None) -> InventoryReport:
         doc_rows = await self._read_batch(
-            "documents", self.documents, self._DOCUMENT_PROJECTION
+            "documents",
+            self.documents,
+            self._DOCUMENT_PROJECTION,
+            restart_on_empty=restart_on_empty,
+            exhausted=exhausted,
         )
         file_collection = self.gridfs.db["fs.files"] if hasattr(self.gridfs, "db") else getattr(
             self.gridfs, "files", None
@@ -185,8 +228,20 @@ class OfflineInventoryScanner:
         )
         if file_collection is None or chunk_collection is None:
             raise TypeError("GridFS adapter must expose fs.files and fs.chunks")
-        file_rows = await self._read_batch("files", file_collection, self._FILE_PROJECTION)
-        chunk_rows = await self._read_batch("chunks", chunk_collection, self._CHUNK_PROJECTION)
+        file_rows = await self._read_batch(
+            "files",
+            file_collection,
+            self._FILE_PROJECTION,
+            restart_on_empty=restart_on_empty,
+            exhausted=exhausted,
+        )
+        chunk_rows = await self._read_batch(
+            "chunks",
+            chunk_collection,
+            self._CHUNK_PROJECTION,
+            restart_on_empty=restart_on_empty,
+            exhausted=exhausted,
+        )
 
         self._issued = {}
         for document in doc_rows:
@@ -229,19 +284,25 @@ class OfflineInventoryScanner:
         )
         return report
 
-    async def _read_batch(self, name, collection, projection):
+    async def _read_batch(
+        self, name, collection, projection, *, restart_on_empty, exhausted=None
+    ):
+        if exhausted is not None and exhausted[name]:
+            return []
         after = self._after[name]
         query: dict[str, Any] = {}
         if self._has_after[name]:
             query["$expr"] = {"$gt": ["$_id", {"$literal": after}]}
         cursor = collection.find(query, projection).sort([("_id", 1)]).limit(self.batch_size)
         rows = await cursor.to_list(length=self.batch_size)
-        if not rows and self._has_after[name]:
+        if not rows and self._has_after[name] and restart_on_empty:
             self._after[name] = None
             self._has_after[name] = False
             rows = await collection.find({}, projection).sort([("_id", 1)]).limit(
                 self.batch_size
             ).to_list(length=self.batch_size)
+        elif not rows and exhausted is not None:
+            exhausted[name] = True
         if rows:
             self._after[name] = rows[-1].get("_id")
             self._has_after[name] = True
