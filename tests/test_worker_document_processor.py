@@ -85,7 +85,7 @@ def test_processing_correlation_is_original_or_deterministic_legacy_uuid5():
         cycle_id,
         "reception-original",
         "already-resolved-processing-id",
-    ) == ("already-resolved-processing-id", "reception")
+    ) == ("already-resolved-processing-id", "manual_retry")
     transient = _document(
         correlation_id="reception-original",
         processing_correlation_id="transient-processing-id",
@@ -99,6 +99,72 @@ def test_processing_correlation_is_original_or_deterministic_legacy_uuid5():
         "legacy_processing",
     )
     assert transient.processing_correlation_id == "transient-processing-id"
+
+
+@pytest.mark.parametrize(
+    ("reception_id", "cycle_id"),
+    [
+        ("original-reception", "administrative-cycle-correlation"),
+        ("same-opaque-id", "same-opaque-id"),
+    ],
+)
+def test_manual_retry_processing_source_comes_from_durable_cycle_field_presence(
+    reception_id, cycle_id
+):
+    from src.worker.document_processor import resolve_processing_correlation
+
+    assert resolve_processing_correlation(
+        str(ObjectId()),
+        str(uuid4()),
+        reception_id,
+        cycle_id,
+    ) == (cycle_id, "manual_retry")
+
+
+@pytest.mark.asyncio
+async def test_manual_retry_worker_event_uses_effective_hash_and_source(
+    monkeypatch, caplog
+):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    original_id = "original-reception"
+    administrative_id = "admin-retry-correlation"
+    document = _document(
+        correlation_id=original_id,
+        processing_correlation_id=administrative_id,
+    )
+    repository, gridfs, ms2 = _dependencies()
+    observed = []
+
+    async def extract(*_args, **_kwargs):
+        observed.append(get_correlation_id())
+        return SimpleNamespace(content="text", page_count=1)
+
+    ms2.extract.side_effect = extract
+    caplog.set_level(logging.INFO)
+    await _process(
+        processor,
+        document,
+        processing_repository=repository,
+        gridfs_repository=gridfs,
+        ms2_client=ms2,
+    )
+
+    started = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "document.processing.started"
+    )
+    assert observed == [administrative_id]
+    assert document.correlation_id == original_id
+    assert document.processing_correlation_id == administrative_id
+    assert started.correlation_source == "manual_retry"
+    assert started.correlation_id_hash == hashlib.sha256(
+        administrative_id.encode()
+    ).hexdigest()
+    rendered = JsonFormatter("pdf-worker").format(started)
+    assert administrative_id not in rendered
+    assert original_id not in rendered
 
 
 @pytest.mark.parametrize(

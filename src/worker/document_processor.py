@@ -240,10 +240,7 @@ def resolve_processing_correlation(
             "processing_correlation_id does not follow the approved grammar"
         )
     if processing_correlation_id is not None:
-        return (
-            processing_correlation_id,
-            "reception" if correlation_id is not None else "legacy_processing",
-        )
+        return processing_correlation_id, "manual_retry"
     if correlation_id is not None:
         return correlation_id, "reception"
     return (

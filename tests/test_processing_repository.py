@@ -635,6 +635,12 @@ async def test_claim_returns_the_updated_document_as_document_model(
 ):
     repo = repo_with_mocks
     claimed = _claimed_document(processing_cycle_id="cycle-1", attempt_count=3)
+    claimed.update(
+        {
+            "correlation_id": "original-reception",
+            "processing_correlation_id": "administrative-cycle-correlation",
+        }
+    )
     repo.collection.find_one_and_update.return_value = claimed
 
     result = await repo.claim_pending("worker-a")
@@ -645,6 +651,8 @@ async def test_claim_returns_the_updated_document_as_document_model(
     assert result.worker_id == "worker-a"
     assert result.processing_cycle_id == "cycle-1"
     assert result.attempt_count == 3
+    assert result.correlation_id == "original-reception"
+    assert result.processing_correlation_id == "administrative-cycle-correlation"
 
 
 @pytest.mark.asyncio
@@ -933,6 +941,8 @@ async def test_recover_expired_processing_returns_updated_document_and_atomic_co
             "upload_owner_id": "upload-owner",
             "upload_lease_until": NOW + timedelta(minutes=10),
             "upload_fencing_token": "upload-token",
+            "correlation_id": "original-reception",
+            "processing_correlation_id": "administrative-cycle-correlation",
         }
     )
     repo.collection.find_one_and_update.return_value = raw_document
@@ -973,11 +983,16 @@ async def test_recover_expired_processing_returns_updated_document_and_atomic_co
     new_token = UUID(_literal_value(fields["fencing_token"]))
     assert str(new_token) != previous_token
     assert DocumentStatus(result.status) is DocumentStatus.PROCESSING
+    assert result.processing_cycle_id == "cycle-preserved"
+    assert result.correlation_id == "original-reception"
+    assert result.processing_correlation_id == "administrative-cycle-correlation"
 
     protected_fields = {
         "updated_at",
         "processing_cycle_id",
         "processing_cycle_started_at",
+        "correlation_id",
+        "processing_correlation_id",
         "attempt_count",
         "next_retry_at",
         "upload_owner_id",
@@ -2236,6 +2251,10 @@ async def test_schedule_transient_retry_builds_one_atomic_bounded_release(
         "content",
         "page_count",
     ]
+    assert "processing_correlation_id" not in update[0]["$set"]
+    assert "correlation_id" not in update[0]["$set"]
+    assert "processing_correlation_id" not in update[1]["$unset"]
+    assert "correlation_id" not in update[1]["$unset"]
     assert repo.collection.update_one.call_args.kwargs == {"upsert": False}
     repo.collection.update_one.assert_awaited_once()
     repo.collection.find_one.assert_not_awaited()
