@@ -35,6 +35,16 @@ class BackupRuntimeConfig:
     max_archive_bytes: int = 10 * 1024**3
 
     def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise ValueError("enabled must be an explicit boolean")
+        if not isinstance(self.daily_time, time):
+            raise ValueError("daily_time must be a UTC wall-clock time")
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or self.timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be positive")
         for name in (
             "destination_directory", "temporary_directory", "lock_path",
             "journal_path", "mongo_version",

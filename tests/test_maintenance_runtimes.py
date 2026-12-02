@@ -7,6 +7,7 @@ from src.maintenance.backup_dump import DumpRequest
 from src.maintenance.backup_runtime import BackupRuntimeConfig, OfflineBackupRuntime
 from src.maintenance.backup_restore import RestoreError, RestoreTarget
 from src.maintenance.restore_runtime import (
+    BackupRestoreWorkflow,
     RestorePreflightEvidence,
     VerifiedRestorePreflight,
 )
@@ -78,6 +79,26 @@ def test_restore_preflight_maps_complete_verified_evidence():
     assert result["source_reachable"] is False
     assert result["restore_role_minimal"] is True
     assert result["instance_id"] == "restore-1"
+
+
+def test_validation_target_is_bound_to_completed_restore_evidence():
+    evidence = {
+        "status": "completed",
+        "processing_enabled": False,
+        "target_instance_id": "restore-1",
+        "database": "stage_restore",
+        "sha256": "a" * 64,
+        "backup": "backup-20260101T000000Z-run",
+        "restore_lock_path": "/var/lock/restore",
+        "restore_run_id": "run-1",
+    }
+    target = BackupRestoreWorkflow.validation_target(restore_target(), evidence)
+    assert target["backup_sha256"] == "a" * 64
+    assert target["restore_run_id"] == "run-1"
+    assert target["processing_enabled"] is False
+    evidence["status"] = "partial"
+    with pytest.raises(RestoreError, match="durable restore evidence"):
+        BackupRestoreWorkflow.validation_target(restore_target(), evidence)
 
 
 def test_backup_runtime_disabled_by_default_is_inert(tmp_path):
