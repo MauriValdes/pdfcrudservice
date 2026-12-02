@@ -283,6 +283,25 @@ class IsolatedBackupRestore:
                     or not re.match(r"^\d+\.", server_version)
                     or server_version.split(".", 1)[0] != manifest["mongo_version"].split(".", 1)[0]):
                 raise RestoreError("MongoDB version major is incompatible")
+            # Recheck immediately before the first mutation. The destination must
+            # still be empty and the source unreachable after tool/version checks.
+            try:
+                latest = self.preflight.inspect(target)
+            except Exception:
+                raise RestoreError("destination preflight revalidation failed") from None
+            required_preflight = (
+                "instance_id", "database", "empty", "api_active", "worker_active",
+                "maintenance_active", "source_reachable", "credential_valid",
+                "restore_role_minimal", "endpoint", "authenticated_user",
+                "mongo_version",
+            )
+            if (
+                not isinstance(latest, dict)
+                or any(latest.get(key) != details.get(key) for key in required_preflight)
+                or latest.get("empty") is not True
+                or latest.get("source_reachable") is not False
+            ):
+                raise RestoreError("destination preflight changed before restore")
         except BaseException:
             lock.release()
             raise
