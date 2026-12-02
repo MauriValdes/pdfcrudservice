@@ -76,9 +76,15 @@ class InvalidObjectIdError(ValueError):
 
 
 class DocumentRepository:
-    def __init__(self, db):
+    def __init__(self, db, *, collection_name: str | None = None):
+        if collection_name is not None and (
+            not isinstance(collection_name, str) or not collection_name.strip()
+        ):
+            raise ValueError("collection_name must be a non-empty string")
         self.db = db
-        self.collection = _UnavailableAwareCollection(db[settings.mongo_collection])
+        self.collection = _UnavailableAwareCollection(
+            db[collection_name or settings.mongo_collection]
+        )
 
     async def find_by_checksum(self, checksum: str) -> dict | None:
         """Busca un documento en la base de datos por su hash único."""

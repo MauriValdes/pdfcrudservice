@@ -537,9 +537,13 @@ def _as_utc_datetime(value: object) -> datetime | None:
 class ProcessingRepository:
     """Persistencia de las operaciones de propiedad de los trabajos."""
 
-    def __init__(self, db):
+    def __init__(self, db, *, collection_name: str | None = None):
+        if collection_name is not None and (
+            not isinstance(collection_name, str) or not collection_name.strip()
+        ):
+            raise ValueError("collection_name must be a non-empty string")
         self.db = db
-        self.collection = db[settings.mongo_collection]
+        self.collection = db[collection_name or settings.mongo_collection]
 
     async def claim_pending(
         self,
