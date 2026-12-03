@@ -175,6 +175,238 @@ class SubprocessMongoRestoreRunner:
                 directory.rmdir()
 
 
+class DockerExecMongoRestoreRunner:
+    """Run mongorestore in a disposable client on the verified destination network.
+
+    WSL owns Docker. The helper receives no Docker socket and binds the archive
+    and private URI config read-only; it is attached only to RestoreContext's
+    internal Mongo network.
+    """
+
+    def __init__(
+        self,
+        context,
+        *,
+        image: str = "mongo:8.0.38",
+        expected_tools_version: str = _EXPECTED_TOOLS_VERSION,
+        docker: str | None = None,
+    ):
+        from src.maintenance.restore_context import RestoreContext
+
+        if not isinstance(context, RestoreContext):
+            raise TypeError("context must be a verified RestoreContext")
+        if not image or any(char.isspace() for char in image):
+            raise ValueError("restore tools image is invalid")
+        self.context = context
+        self.image = image
+        self.expected_tools_version = expected_tools_version
+        self.docker = docker or context.docker
+
+    def version(self, *, timeout: float) -> str:
+        self.context.inspect()
+        try:
+            result = subprocess.run(
+                [
+                    self.docker, "run", "--pull=never", "--rm", "--network",
+                    f"container:{self.context.container_id}",
+                    self.image, "mongorestore", "--version",
+                ],
+                capture_output=True, text=True, timeout=timeout, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RestoreError("mongorestore version check failed in restore context") from error
+        match = re.search(r"mongorestore version:\s*([0-9.]+)", result.stdout or "")
+        if result.returncode or not match:
+            raise RestoreError("mongorestore is unavailable in restore context")
+        version = match.group(1)
+        if version != self.expected_tools_version:
+            raise RestoreError("mongorestore version is not approved")
+        return version
+
+    def restore(
+        self,
+        *,
+        config: bytes,
+        archive: Path,
+        database: str,
+        namespaces: tuple[str, ...],
+        timeout: float,
+    ) -> str:
+        if not isinstance(config, bytes) or not config:
+            raise RestoreError("protected restore configuration is invalid")
+        original_archive = Path(archive)
+        info = original_archive.lstat()
+        if original_archive.is_symlink() or not stat.S_ISREG(info.st_mode):
+            raise RestoreError("restore archive is not a regular file")
+        archive = original_archive.resolve(strict=True)
+        if any(char in str(archive) for char in ",\r\n\x00"):
+            raise RestoreError("restore archive path is not mountable")
+        source_databases = {namespace.split(".", 1)[0] for namespace in namespaces}
+        if len(source_databases) != 1:
+            raise RestoreError("restore namespaces span multiple source databases")
+        source_database = next(iter(source_databases))
+        if (
+            not isinstance(database, str)
+            or not re.fullmatch(r"^[A-Za-z0-9_-]+$", database)
+            or not namespaces
+            or any(not _NS.fullmatch(namespace) for namespace in namespaces)
+        ):
+            raise RestoreError("restore namespaces are invalid")
+        if any(namespace.split(".", 1)[0] != source_database for namespace in namespaces):
+            raise RestoreError("restore namespaces span multiple source databases")
+
+        self.context.inspect()
+        directory = Path(tempfile.mkdtemp(prefix="pdf-mongorestore-context-"))
+        keep_config = False
+        config_path = directory / "restore.yaml"
+        helper_id: str | None = None
+        try:
+            if os.name == "posix":
+                directory.chmod(0o700)
+            descriptor = os.open(
+                config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600 if os.name == "posix" else 0o600,
+            )
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(config)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+            uri_match = re.search(
+                rb'(?m)^uri:\s*("(?:\\.|[^"])*"|\'[^\']*\')\s*$',
+                config,
+            )
+            if not uri_match:
+                raise RestoreError("protected restore configuration is invalid")
+            connection_uri = (
+                json.loads(uri_match.group(1))
+                if uri_match.group(1).startswith(b'"')
+                else uri_match.group(1)[1:-1].decode()
+            )
+
+            helper_name = f"pdf-mongorestore-{uuid.uuid4().hex}"
+            command = [
+                self.docker, "create", "--name", helper_name,
+                "--network", f"container:{self.context.container_id}",
+                "--label",
+                f"com.pdfcrud.restore-context={self.context.container_id}",
+                "--mount",
+                f"type=bind,src={config_path.resolve()},dst=/run/restore.yaml,readonly",
+                "--mount",
+                f"type=bind,src={archive},dst=/run/restore.archive,readonly",
+                "--user", "0:0", "--pull=never",
+                self.image, "mongorestore",
+                "--config", "/run/restore.yaml",
+                "--archive=/run/restore.archive",
+                "--stopOnError",
+            ]
+            for namespace in namespaces:
+                command.extend(["--nsInclude", namespace])
+            if source_database != database:
+                command.extend([
+                    "--nsFrom", f"{source_database}.*",
+                    "--nsTo", f"{database}.*",
+                ])
+            try:
+                created = subprocess.run(
+                    command, capture_output=True, text=True, timeout=30, check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                raise RestoreError("could not create isolated mongorestore client") from error
+            if created.returncode or not created.stdout.strip():
+                raise RestoreError("could not create isolated mongorestore client")
+            helper_id = created.stdout.strip()
+            if any(char.isspace() for char in helper_id):
+                raise RestoreError("Docker returned an ambiguous restore client identity")
+
+            self.context.inspect()
+            self.context.verify_helper(helper_id)
+            try:
+                process = subprocess.Popen(
+                    [self.docker, "start", "--attach", helper_id],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            except OSError as error:
+                raise RestoreError("could not start isolated mongorestore client") from error
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except BaseException:
+                try:
+                    process.terminate()
+                except BaseException:
+                    pass
+                try:
+                    process.wait(timeout=2)
+                except BaseException:
+                    pass
+                removed = self._remove_helper(helper_id)
+                if not removed:
+                    keep_config = True
+                    raise RestoreTerminationUnconfirmed(
+                        config_path=str(config_path),
+                        process_id=getattr(process, "pid", None),
+                    ) from None
+                helper_id = None
+                raise RestoreTerminationUnconfirmed(
+                    config_path=None, process_id=getattr(process, "pid", None),
+                ) from None
+
+            if process.returncode is None:
+                removed = self._remove_helper(helper_id)
+                keep_config = not removed
+                if removed:
+                    helper_id = None
+                raise RestoreTerminationUnconfirmed(
+                    config_path=str(config_path) if keep_config else None,
+                    process_id=getattr(process, "pid", None),
+                )
+            diagnostic = _sanitize_diagnostic((stderr or b"")[:4096], connection_uri)
+            if process.returncode:
+                raise RestoreError(
+                    "mongorestore rejected the archive"
+                    + (f": {diagnostic}" if diagnostic else "")
+                )
+            if not self._remove_helper(helper_id):
+                keep_config = True
+                raise RestoreTerminationUnconfirmed(
+                    config_path=str(config_path), process_id=getattr(process, "pid", None),
+                )
+            helper_id = None
+            return "completed"
+        except RestoreTerminationUnconfirmed:
+            raise
+        except BaseException:
+            if helper_id is not None:
+                if not self._remove_helper(helper_id):
+                    keep_config = True
+                    raise RestoreTerminationUnconfirmed(
+                        config_path=str(config_path), process_id=None,
+                    ) from None
+                helper_id = None
+            raise
+        finally:
+            if helper_id is not None:
+                if not self._remove_helper(helper_id):
+                    keep_config = True
+            if not keep_config:
+                config_path.unlink(missing_ok=True)
+                directory.rmdir()
+
+    def _remove_helper(self, helper_id: str) -> bool:
+        try:
+            removed = subprocess.run(
+                [self.docker, "rm", "--force", helper_id],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            if removed.returncode:
+                return False
+            self.context.inspect()
+            return True
+        except BaseException:
+            return False
+
+
 class IsolatedBackupRestore:
     def __init__(self, *, backup_root: str | Path, lock_path: str | Path,
                  evidence_path: str | Path, allowlist: set[str],
