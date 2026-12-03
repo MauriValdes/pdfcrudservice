@@ -85,6 +85,7 @@ class OfflineBackupRuntime:
             temporary_limit_bytes=config.temporary_limit_bytes,
             temporary_directory=config.temporary_directory,
             mongo_data_directory=config.mongo_data_directory,
+            expected_database=config.request.database,
             alert=alert,
         )
         self.dumper = dumper_factory(

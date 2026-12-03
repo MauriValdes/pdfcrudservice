@@ -11,7 +11,7 @@ from src.maintenance.offline_maintenance import (
 )
 
 
-def valid_backup(root, name, stamp):
+def valid_backup(root, name, stamp, *, database="processed_pdfs"):
     from datetime import datetime
 
     label = name
@@ -26,7 +26,7 @@ def valid_backup(root, name, stamp):
         "created_at_utc": stamp, "size_bytes": len(payload),
         "sha256": hashlib.sha256(payload).hexdigest(),
         "mongo_version": "8.0.0", "tools_version": "100.20.1",
-        "database": "processed_pdfs",
+        "database": database,
         "collections": ["processed_pdfs", "fs.files", "fs.chunks"],
         "run_id": f"run-{label}", "mode": "offline",
         "validation": {"passed": True, "verifier": "fixture"},
@@ -165,6 +165,25 @@ def test_validation_requires_atomic_publisher_name_and_exact_manifest(tmp_path):
     scheduler = BackupScheduler(tmp_path, tmp_path / "run.lock")
     with pytest.raises(ValueError):
         scheduler._valid_backup(path)
+
+
+def test_validation_uses_configured_database_and_rejects_other_sources(tmp_path):
+    authorized = valid_backup(
+        tmp_path, "authorized-source", "2026-01-01T00:00:00Z",
+        database="b5_source_data",
+    )
+    scheduler = BackupScheduler(
+        tmp_path, tmp_path / "run.lock", expected_database="b5_source_data"
+    )
+
+    assert scheduler._valid_backup(authorized)
+
+    unauthorized = valid_backup(
+        tmp_path, "unauthorized-source", "2026-01-02T00:00:00Z",
+        database="other_source",
+    )
+    with pytest.raises(ValueError, match="configured database"):
+        scheduler._valid_backup(unauthorized)
 
 
 @pytest.mark.parametrize(

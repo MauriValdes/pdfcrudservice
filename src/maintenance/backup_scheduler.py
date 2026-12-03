@@ -27,10 +27,13 @@ class BackupScheduler:
         temporary_directory: str | Path | None = None,
         stale_after_seconds: float = 36 * 3600,
         mongo_data_directory: str | Path | None = None,
+        expected_database: str = "processed_pdfs",
         alert=None,
     ):
         if temporary_limit_bytes <= 0 or stale_after_seconds <= 0:
             raise ValueError("storage and staleness limits must be positive")
+        if not isinstance(expected_database, str) or not expected_database.strip():
+            raise ValueError("expected backup database must be explicit")
         self.destination = Path(destination_directory)
         self.temporary_directory = Path(
             temporary_directory if temporary_directory is not None
@@ -40,6 +43,7 @@ class BackupScheduler:
         self.mongo_data_directory = (
             Path(mongo_data_directory) if mongo_data_directory is not None else None
         )
+        self.expected_database = expected_database
         self.enabled = enabled
         self.daily_time = daily_time
         self.temporary_limit_bytes = temporary_limit_bytes
@@ -248,13 +252,13 @@ class BackupScheduler:
         try:
             DumpRequest(
                 uri="mongodb://backup@localhost/processed_pdfs",
-                database=manifest["database"],
+                database=self.expected_database,
                 collections=tuple(manifest["collections"]),
             )
         except (TypeError, ValueError) as error:
             raise ValueError("manifest dump selection is invalid") from error
-        if manifest["database"] != "processed_pdfs":
-            raise ValueError("manifest database must be processed_pdfs")
+        if manifest["database"] != self.expected_database:
+            raise ValueError("manifest database does not match configured database")
         if (
             not manifest["run_id"]
             or re.fullmatch(r"[A-Za-z0-9_.-]+", manifest["run_id"]) is None

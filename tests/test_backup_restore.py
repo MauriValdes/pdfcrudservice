@@ -53,7 +53,7 @@ class Runner:
         return "completed"
 
 
-def setup_backup(tmp_path):
+def setup_backup(tmp_path, *, database="processed_pdfs"):
     root = tmp_path / "backups"
     root.mkdir()
     data = b"synthetic archive content"
@@ -65,7 +65,7 @@ def setup_backup(tmp_path):
     (directory / "archive.archive").write_bytes(data)
     manifest = {
         "created_at_utc": stamp, "mongo_version": "8.0.1",
-        "tools_version": "100.20.1", "database": "processed_pdfs",
+        "tools_version": "100.20.1", "database": database,
         "collections": ["processed_pdfs", "fs.files", "fs.chunks"],
         "run_id": "run", "mode": "offline", "size_bytes": len(data),
         "sha256": digest,
@@ -75,12 +75,17 @@ def setup_backup(tmp_path):
     return root, directory, manifest
 
 
-def make_restore(tmp_path, root, preflight=None, runner=None):
+def make_restore(
+    tmp_path, root, preflight=None, runner=None, *,
+    expected_backup_database="processed_pdfs",
+    target_database="processed_pdfs",
+):
     return IsolatedBackupRestore(
         backup_root=root, lock_path=tmp_path / "restore.lock",
         evidence_path=tmp_path / "restore-evidence.json",
         allowlist={"restore-instance-uuid"},
-        database_allowlist={"processed_pdfs"},
+        database_allowlist={target_database},
+        expected_backup_database=expected_backup_database,
         preflight=preflight or Preflight(), runner=runner or Runner(),
     )
 
@@ -126,6 +131,50 @@ def test_restore_evidence_and_journal_share_run_and_backup_identity(tmp_path):
     assert completion["backup_sha256"] == evidence["sha256"] == manifest["sha256"]
     assert evidence["restore_lock_path"] == str(restore.lock_path.resolve())
     assert evidence["processing_enabled"] is False
+
+
+def test_restore_validates_configured_source_database_and_rejects_other_sources(
+    tmp_path,
+):
+    root, backup, manifest = setup_backup(
+        tmp_path, database="b5_source_data"
+    )
+    runner = Runner()
+    destination_preflight = Preflight(database="stage6_restore")
+    restore = make_restore(
+        tmp_path,
+        root,
+        preflight=destination_preflight,
+        runner=runner,
+        expected_backup_database="b5_source_data",
+        target_database="stage6_restore",
+    )
+    chosen_target = target(
+        database="stage6_restore",
+        uri="mongodb://restore:secret@isolated:27017/stage6_restore",
+    )
+
+    result = restore.restore(
+        backup,
+        chosen_target,
+        confirmation=restore.confirmation(
+            chosen_target, backup, manifest["sha256"]
+        ),
+        services_stopped=True,
+    )
+
+    assert result["status"] == "completed"
+    assert runner.args["database"] == "stage6_restore"
+    assert runner.args["namespaces"] == (
+        "b5_source_data.processed_pdfs",
+        "b5_source_data.fs.files",
+        "b5_source_data.fs.chunks",
+    )
+
+    manifest["database"] = "other_source"
+    (backup / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(RestoreError, match="backup"):
+        restore._backup(backup)
 
 
 def test_restore_rejects_corrupt_backup_before_preflight(tmp_path):

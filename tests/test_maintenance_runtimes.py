@@ -127,6 +127,30 @@ def test_backup_runtime_disabled_by_default_is_inert(tmp_path):
     assert not (tmp_path / "backups").exists()
 
 
+def test_backup_runtime_authorizes_request_database_for_manifest_validation(
+    tmp_path,
+):
+    config = BackupRuntimeConfig(
+        enabled=True,
+        destination_directory=tmp_path / "backups",
+        temporary_directory=tmp_path / "tmp",
+        lock_path=tmp_path / "operator.lock",
+        journal_path=tmp_path / "maintenance.jsonl",
+        request=DumpRequest(
+            uri="mongodb://backup:secret@mongo:27017/b5_source_data",
+            database="b5_source_data",
+            collections=("processed_pdfs", "fs.files", "fs.chunks"),
+        ),
+        mongo_version="8.0.0",
+    )
+
+    runtime = OfflineBackupRuntime(
+        config, dump_runner=object(), archive_verifier=object()
+    )
+
+    assert runtime.scheduler.expected_database == config.request.database
+
+
 def test_backup_runtime_requires_enabled_flag_before_manual_execution(tmp_path):
     config = BackupRuntimeConfig(
         enabled=False,

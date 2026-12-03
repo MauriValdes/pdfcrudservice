@@ -412,9 +412,15 @@ class IsolatedBackupRestore:
                  evidence_path: str | Path, allowlist: set[str],
                  database_allowlist: set[str],
                  preflight: RestorePreflight, runner: RestoreRunner,
+                 expected_backup_database: str = "processed_pdfs",
                  timeout_seconds: float = 600, max_archive_bytes: int = 10 * 1024**3):
         if timeout_seconds <= 0 or max_archive_bytes <= 0:
             raise ValueError("restore limits must be positive")
+        if (
+            not isinstance(expected_backup_database, str)
+            or not expected_backup_database.strip()
+        ):
+            raise ValueError("expected backup database must be explicit")
         self.backup_root = Path(backup_root).resolve()
         self.lock_path = Path(lock_path)
         self.evidence_path = Path(evidence_path)
@@ -422,6 +428,7 @@ class IsolatedBackupRestore:
         self.database_allowlist = frozenset(database_allowlist)
         self.preflight = preflight
         self.runner = runner
+        self.expected_backup_database = expected_backup_database
         self.timeout_seconds = timeout_seconds
         self.max_archive_bytes = max_archive_bytes
         self.restore_journal_path = self.evidence_path.with_suffix(
@@ -437,7 +444,11 @@ class IsolatedBackupRestore:
         if directory.is_symlink() or directory.resolve().parent != self.backup_root:
             raise RestoreError("backup is outside the approved backup directory")
         try:
-            BackupScheduler(directory.parent, self.lock_path)._valid_backup(directory)
+            BackupScheduler(
+                directory.parent,
+                self.lock_path,
+                expected_database=self.expected_backup_database,
+            )._valid_backup(directory)
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
             raise RestoreError("backup manifest, size, checksum, or namespaces are invalid") from error
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
