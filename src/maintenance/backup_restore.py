@@ -37,6 +37,35 @@ _NS = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+$")
 class RestoreError(RuntimeError):
     """Sanitized restore failure."""
 
+    def __init__(self, message: str, *, evidence: dict | None = None):
+        super().__init__(message)
+        self.evidence = dict(evidence) if isinstance(evidence, dict) else None
+
+
+def _restore_failure_evidence(
+    *,
+    stage: str,
+    connection_uri: str,
+    arguments: dict,
+    exit_code: int | None = None,
+    stderr: str | bytes | None = None,
+    error_type: str | None = None,
+) -> dict:
+    raw = (
+        stderr.encode("utf-8", errors="replace")
+        if isinstance(stderr, str)
+        else stderr
+    )
+    sanitized = _sanitize_diagnostic(raw[:4096], connection_uri) if raw else ""
+    return {
+        "schema_version": 1,
+        "stage": stage,
+        "exit_code": exit_code,
+        "error_type": error_type,
+        "stderr": sanitized or None,
+        "arguments": arguments,
+    }
+
 
 class RestoreInterrupted(RestoreError):
     pass
@@ -166,8 +195,29 @@ class SubprocessMongoRestoreRunner:
                 )
             diagnostic = _sanitize_diagnostic((stderr or b"")[:4096], connection_uri)
             if result.returncode:
+                source_database = next(iter(source_databases))
+                arguments = {
+                    "tool": Path(self.executable).name,
+                    "stop_on_error": True,
+                    "namespace_includes": list(namespaces),
+                    "namespace_from": (
+                        f"{source_database}.*"
+                        if source_database != database
+                        else None
+                    ),
+                    "namespace_to": (
+                        f"{database}.*" if source_database != database else None
+                    ),
+                }
                 raise RestoreError("mongorestore rejected the archive"
-                                   + (f": {diagnostic}" if diagnostic else ""))
+                                   + (f": {diagnostic}" if diagnostic else ""),
+                                   evidence=_restore_failure_evidence(
+                                       stage="mongorestore",
+                                       connection_uri=connection_uri,
+                                       arguments=arguments,
+                                       exit_code=result.returncode,
+                                       stderr=stderr or b"",
+                                   ))
             return "completed"
         finally:
             if not keep_config:
@@ -294,7 +344,14 @@ class DockerExecMongoRestoreRunner:
                 f"type=bind,src={config_path.resolve()},dst=/run/restore.yaml,readonly",
                 "--mount",
                 f"type=bind,src={archive},dst=/run/restore.archive,readonly",
-                "--user", "0:0", "--pull=never",
+                # Bind-mounted private inputs are owned by the operator. Run
+                # as that non-root identity so mongorestore can read mode-0600
+                # config/archive files without widening their permissions.
+                "--user", (
+                    f"{os.getuid()}:{os.getgid()}"
+                    if os.name == "posix"
+                    else "0:0"
+                ), "--pull=never",
                 self.image, "mongorestore",
                 "--config", "/run/restore.yaml",
                 "--archive=/run/restore.archive",
@@ -312,15 +369,95 @@ class DockerExecMongoRestoreRunner:
                     command, capture_output=True, text=True, timeout=30, check=False,
                 )
             except (OSError, subprocess.SubprocessError) as error:
-                raise RestoreError("could not create isolated mongorestore client") from error
+                evidence = _restore_failure_evidence(
+                    stage="docker_create",
+                    connection_uri=connection_uri,
+                    arguments={
+                        "tool": "mongorestore",
+                        "image": self.image,
+                        "network_mode": "container:restore_context",
+                        "helper_user": (
+                            f"{os.getuid()}:{os.getgid()}"
+                            if os.name == "posix"
+                            else "0:0"
+                        ),
+                        "read_only_mounts": ["restore_config", "archive"],
+                        "namespace_includes": list(namespaces),
+                        "namespace_from": (
+                            f"{source_database}.*"
+                            if source_database != database
+                            else None
+                        ),
+                        "namespace_to": (
+                            f"{database}.*" if source_database != database else None
+                        ),
+                    },
+                    error_type=type(error).__name__,
+                )
+                raise RestoreError(
+                    "could not create isolated mongorestore client",
+                    evidence=evidence,
+                ) from None
             if created.returncode or not created.stdout.strip():
-                raise RestoreError("could not create isolated mongorestore client")
+                raise RestoreError(
+                    "could not create isolated mongorestore client",
+                    evidence=_restore_failure_evidence(
+                        stage="docker_create",
+                        connection_uri=connection_uri,
+                        arguments={
+                            "tool": "mongorestore",
+                            "image": self.image,
+                            "network_mode": "container:restore_context",
+                            "helper_user": (
+                                f"{os.getuid()}:{os.getgid()}"
+                                if os.name == "posix"
+                                else "0:0"
+                            ),
+                            "read_only_mounts": ["restore_config", "archive"],
+                            "namespace_includes": list(namespaces),
+                            "namespace_from": (
+                                f"{source_database}.*"
+                                if source_database != database
+                                else None
+                            ),
+                            "namespace_to": (
+                                f"{database}.*" if source_database != database else None
+                            ),
+                        },
+                        exit_code=created.returncode,
+                        stderr=created.stderr or "",
+                    ),
+                )
             helper_id = created.stdout.strip()
             if any(char.isspace() for char in helper_id):
                 raise RestoreError("Docker returned an ambiguous restore client identity")
 
             self.context.inspect()
-            self.context.verify_helper(helper_id)
+            try:
+                self.context.verify_helper(helper_id)
+            except RestoreError as error:
+                raise RestoreError(
+                    str(error),
+                    evidence=_restore_failure_evidence(
+                        stage="helper_verify",
+                        connection_uri=connection_uri,
+                        arguments={
+                            "tool": "mongorestore",
+                            "image": self.image,
+                            "network_mode": "container:restore_context",
+                            "namespace_includes": list(namespaces),
+                            "namespace_from": (
+                                f"{source_database}.*"
+                                if source_database != database
+                                else None
+                            ),
+                            "namespace_to": (
+                                f"{database}.*" if source_database != database else None
+                            ),
+                        },
+                        error_type=type(error).__name__,
+                    ),
+                ) from None
             try:
                 process = subprocess.Popen(
                     [self.docker, "start", "--attach", helper_id],
@@ -328,7 +465,28 @@ class DockerExecMongoRestoreRunner:
                     stderr=subprocess.PIPE,
                 )
             except OSError as error:
-                raise RestoreError("could not start isolated mongorestore client") from error
+                raise RestoreError(
+                    "could not start isolated mongorestore client",
+                    evidence=_restore_failure_evidence(
+                        stage="docker_start",
+                        connection_uri=connection_uri,
+                        arguments={
+                            "tool": "mongorestore",
+                            "image": self.image,
+                            "network_mode": "container:restore_context",
+                            "namespace_includes": list(namespaces),
+                            "namespace_from": (
+                                f"{source_database}.*"
+                                if source_database != database
+                                else None
+                            ),
+                            "namespace_to": (
+                                f"{database}.*" if source_database != database else None
+                            ),
+                        },
+                        error_type=type(error).__name__,
+                    ),
+                ) from None
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
             except BaseException:
@@ -365,7 +523,34 @@ class DockerExecMongoRestoreRunner:
             if process.returncode:
                 raise RestoreError(
                     "mongorestore rejected the archive"
-                    + (f": {diagnostic}" if diagnostic else "")
+                    + (f": {diagnostic}" if diagnostic else ""),
+                    evidence=_restore_failure_evidence(
+                        stage="mongorestore",
+                        connection_uri=connection_uri,
+                        arguments={
+                            "tool": "mongorestore",
+                            "image": self.image,
+                            "network_mode": "container:restore_context",
+                            "helper_user": (
+                                f"{os.getuid()}:{os.getgid()}"
+                                if os.name == "posix"
+                                else "0:0"
+                            ),
+                            "read_only_mounts": ["restore_config", "archive"],
+                            "stop_on_error": True,
+                            "namespace_includes": list(namespaces),
+                            "namespace_from": (
+                                f"{source_database}.*"
+                                if source_database != database
+                                else None
+                            ),
+                            "namespace_to": (
+                                f"{database}.*" if source_database != database else None
+                            ),
+                        },
+                        exit_code=process.returncode,
+                        stderr=stderr or b"",
+                    ),
                 )
             if not self._remove_helper(helper_id):
                 keep_config = True
@@ -582,6 +767,9 @@ class IsolatedBackupRestore:
             record.update(status="recovery_required" if uncertain else
                           "interrupted" if isinstance(error, (KeyboardInterrupt, RestoreInterrupted)) else "partial",
                           error_type=type(error).__name__, completed_at=time.time())
+            failure_diagnostic = getattr(error, "evidence", None)
+            if isinstance(failure_diagnostic, dict):
+                record["failure_diagnostic"] = failure_diagnostic
             if uncertain:
                 record.update(process_id=error.process_id,
                               protected_config_path=error.config_path)

@@ -7,6 +7,7 @@ import pytest
 from urllib.parse import urlsplit
 
 from src.maintenance.backup_restore import (
+    DockerExecMongoRestoreRunner,
     IsolatedBackupRestore,
     RestoreError,
     RestoreInterrupted,
@@ -131,6 +132,178 @@ def test_restore_evidence_and_journal_share_run_and_backup_identity(tmp_path):
     assert completion["backup_sha256"] == evidence["sha256"] == manifest["sha256"]
     assert evidence["restore_lock_path"] == str(restore.lock_path.resolve())
     assert evidence["processing_enabled"] is False
+
+
+def test_restore_persists_structured_sanitized_runner_failure_evidence(tmp_path):
+    root, backup, manifest = setup_backup(tmp_path)
+    diagnostic = {
+        "stage": "mongorestore",
+        "exit_code": 2,
+        "stderr": "not authorized",
+        "arguments": {
+            "namespace_includes": [
+                "processed_pdfs.processed_pdfs",
+                "processed_pdfs.fs.files",
+                "processed_pdfs.fs.chunks",
+            ],
+            "namespace_from": "processed_pdfs.*",
+            "namespace_to": "processed_pdfs.*",
+        },
+    }
+    restore = make_restore(
+        tmp_path,
+        root,
+        runner=Runner(failure=RestoreError("mongorestore rejected", evidence=diagnostic)),
+    )
+    confirmation = restore.confirmation(target(), backup, manifest["sha256"])
+
+    with pytest.raises(RestoreInterrupted):
+        restore.restore(
+            backup,
+            target(),
+            confirmation=confirmation,
+            services_stopped=True,
+        )
+
+    evidence = json.loads((tmp_path / "restore-evidence.json").read_text())
+    assert evidence["status"] == "partial"
+    assert evidence["failure_diagnostic"] == diagnostic
+    assert evidence["processing_enabled"] is False
+
+
+def test_docker_restore_runner_sanitizes_and_records_create_stderr_and_effective_args(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from src.maintenance.restore_context import RestoreContext
+
+    uri = "mongodb://restore-user:restore-secret@mongo:27017/stage6_restore"
+    context = RestoreContext(
+        container_id="a" * 64,
+        mongo_container_id="b" * 64,
+        network="target_internal",
+        docker="docker",
+    )
+    monkeypatch.setattr(
+        "src.maintenance.restore_context.RestoreContext.inspect",
+        lambda _self: {},
+    )
+    monkeypatch.setattr(
+        "src.maintenance.backup_restore.subprocess.run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=64,
+            stdout="",
+            stderr=f"denied {uri} restore-secret",
+        ),
+    )
+    archive = tmp_path / "selected.archive"
+    archive.write_bytes(b"archive")
+    runner = DockerExecMongoRestoreRunner(context)
+
+    with pytest.raises(RestoreError) as raised:
+        runner.restore(
+            config=("uri: " + json.dumps(uri) + "\n").encode(),
+            archive=archive,
+            database="stage6_restore",
+            namespaces=(
+                "b5_source_data.processed_pdfs",
+                "b5_source_data.fs.files",
+                "b5_source_data.fs.chunks",
+            ),
+            timeout=30,
+        )
+
+    diagnostic = raised.value.evidence
+    assert diagnostic["stage"] == "docker_create"
+    assert diagnostic["exit_code"] == 64
+    assert "denied" in diagnostic["stderr"]
+    assert "restore-secret" not in json.dumps(diagnostic)
+    assert "mongodb://" not in json.dumps(diagnostic)
+    assert diagnostic["arguments"]["namespace_includes"] == [
+        "b5_source_data.processed_pdfs",
+        "b5_source_data.fs.files",
+        "b5_source_data.fs.chunks",
+    ]
+    assert diagnostic["arguments"]["namespace_from"] == "b5_source_data.*"
+    assert diagnostic["arguments"]["namespace_to"] == "stage6_restore.*"
+
+
+def test_docker_restore_runner_records_sanitized_mongorestore_stderr(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from src.maintenance.restore_context import RestoreContext
+
+    uri = "mongodb://restore-user:restore-secret@mongo:27017/stage6_restore"
+    context = RestoreContext(
+        container_id="a" * 64,
+        mongo_container_id="b" * 64,
+        network="target_internal",
+        docker="docker",
+    )
+    monkeypatch.setattr(
+        "src.maintenance.restore_context.RestoreContext.inspect",
+        lambda _self: {},
+    )
+    monkeypatch.setattr(
+        "src.maintenance.restore_context.RestoreContext.verify_helper",
+        lambda _self, _helper_id: {},
+    )
+    docker_calls = []
+
+    def fake_run(command, **_kwargs):
+        docker_calls.append(command)
+        if command[1] == "create":
+            return SimpleNamespace(returncode=0, stdout="c" * 64, stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    class Process:
+        returncode = 2
+
+        def communicate(self, timeout):
+            return b"", f"restore denied for {uri}; password=restore-secret".encode()
+
+    monkeypatch.setattr(
+        "src.maintenance.backup_restore.subprocess.run", fake_run
+    )
+    monkeypatch.setattr(
+        "src.maintenance.backup_restore.subprocess.Popen",
+        lambda *_args, **_kwargs: Process(),
+    )
+    archive = tmp_path / "selected.archive"
+    archive.write_bytes(b"archive")
+    runner = DockerExecMongoRestoreRunner(context)
+
+    with pytest.raises(RestoreError) as raised:
+        runner.restore(
+            config=("uri: " + json.dumps(uri) + "\n").encode(),
+            archive=archive,
+            database="stage6_restore",
+            namespaces=(
+                "b5_source_data.processed_pdfs",
+                "b5_source_data.fs.files",
+                "b5_source_data.fs.chunks",
+            ),
+            timeout=30,
+        )
+
+    diagnostic = raised.value.evidence
+    serialized = json.dumps(diagnostic)
+    assert diagnostic["stage"] == "mongorestore"
+    assert diagnostic["exit_code"] == 2
+    assert "restore denied" in diagnostic["stderr"]
+    assert "restore-secret" not in serialized
+    assert "mongodb://" not in serialized
+    assert diagnostic["arguments"]["namespace_from"] == "b5_source_data.*"
+    assert diagnostic["arguments"]["namespace_to"] == "stage6_restore.*"
+    assert [call[1] for call in docker_calls] == ["create", "rm"]
+    create_call = docker_calls[0]
+    assert create_call[create_call.index("--user") + 1] == (
+        f"{os.getuid()}:{os.getgid()}" if os.name == "posix" else "0:0"
+    )
+    assert create_call.count("--mount") == 2
+    assert all("readonly" in create_call[index + 1]
+               for index, arg in enumerate(create_call) if arg == "--mount")
 
 
 def test_restore_validates_configured_source_database_and_rejects_other_sources(
