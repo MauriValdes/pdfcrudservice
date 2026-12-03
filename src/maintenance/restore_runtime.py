@@ -46,7 +46,6 @@ class VerifiedRestorePreflight:
     """Adapt B4's typed evidence into the legacy preflight interface."""
 
     _REQUIRED_TRUE = {
-        "destination_empty": True,
         "isolated": True,
         "source_reachable": False,
         "api_active": False,
@@ -61,7 +60,9 @@ class VerifiedRestorePreflight:
             raise TypeError("a real restore preflight evidence provider is required")
         self.provider = provider
 
-    def inspect(self, target: RestoreTarget) -> dict:
+    def inspect(
+        self, target: RestoreTarget, *, require_destination_empty: bool = True
+    ) -> dict:
         evidence = self.provider.inspect(target)
         if (
             not isinstance(evidence, RestorePreflightEvidence)
@@ -87,6 +88,10 @@ class VerifiedRestorePreflight:
         }
         if any(details.get(key) != value for key, value in required.items()):
             raise RestoreError("destination preflight identity does not match the authorized target")
+        if type(details.get("destination_empty")) is not bool:
+            raise RestoreError("destination-empty preflight evidence is invalid")
+        if require_destination_empty and details["destination_empty"] is not True:
+            raise RestoreError("destination preflight security gates failed")
         if any(details.get(key) is not value for key, value in self._REQUIRED_TRUE.items()):
             raise RestoreError("destination preflight security gates failed")
         version = details.get("mongo_version")
@@ -281,7 +286,7 @@ class RestoreContextValidationFactory:
             )
             normalized_preflight = VerifiedRestorePreflight(
                 self.preflight_provider
-            ).inspect(restore_target)
+            ).inspect(restore_target, require_destination_empty=False)
         except Exception:
             raise RestoreValidationError(
                 "live restore-context preflight evidence is unavailable"
@@ -295,7 +300,6 @@ class RestoreContextValidationFactory:
             "database": target["database"],
             "endpoint": expected_restore_endpoint,
             "authenticated_user": parsed_source.username,
-            "empty": True,
             "isolated": True,
             "source_reachable": False,
             "api_active": False,
@@ -311,7 +315,7 @@ class RestoreContextValidationFactory:
             if name not in {
                 "isolated", "source_reachable", "api_active", "worker_active",
                 "maintenance_active", "recovery_pending", "credential_valid",
-                "restore_role_minimal", "empty",
+                "restore_role_minimal",
             }
         ) or any(
             type(details.get(name)) is not bool or details.get(name) is not value
@@ -319,7 +323,7 @@ class RestoreContextValidationFactory:
             if name in {
                 "isolated", "source_reachable", "api_active", "worker_active",
                 "maintenance_active", "recovery_pending", "credential_valid",
-                "restore_role_minimal", "empty",
+                "restore_role_minimal",
             }
         ):
             raise RestoreValidationError(

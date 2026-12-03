@@ -75,6 +75,9 @@ def fake_docker_inspect(monkeypatch):
 
 
 class FreshPreflight:
+    def __init__(self, *, destination_empty=True):
+        self.destination_empty = destination_empty
+
     def inspect(self, target):
         parsed_user = target.uri.split("://", 1)[1].split(":", 1)[0]
         return RestorePreflightEvidence(
@@ -86,7 +89,7 @@ class FreshPreflight:
                 "database": target.database,
                 "endpoint": "10.0.0.2:27017",
                 "authenticated_user": parsed_user,
-                "destination_empty": True,
+                "destination_empty": self.destination_empty,
                 "isolated": True,
                 "source_reachable": False,
                 "api_active": False,
@@ -100,13 +103,13 @@ class FreshPreflight:
         )
 
 
-def validation_factory(tmp_path):
+def validation_factory(tmp_path, *, destination_empty=True):
     return {
         "evidence_path": tmp_path / "restore-evidence.json",
         "report_path": tmp_path / "validation.json",
         "audit_journal_path": tmp_path / "validation-audit.jsonl",
         "operator_lock_path": tmp_path / "restore.lock",
-        "preflight_provider": FreshPreflight(),
+        "preflight_provider": FreshPreflight(destination_empty=destination_empty),
         "allowlist": {"target-id"},
         "read_only_uri": "mongodb://audit:readonly@10.0.0.2:27017/db?authSource=db",
         "read_only_role": "pdf_restore_readonly",
@@ -601,7 +604,9 @@ def test_restore_workflow_refuses_independent_validation_evidence_or_lock(
         )
 
 
-@pytest.mark.parametrize("failure", ["stale", "wrong_identity"])
+@pytest.mark.parametrize(
+    "failure", ["stale", "simulated", "wrong_identity", "recovery_pending"]
+)
 def test_restore_context_factory_fails_closed_on_stale_or_incompatible_preflight(
     tmp_path, monkeypatch, failure,
 ):
@@ -618,8 +623,18 @@ def test_restore_context_factory_fails_closed_on_stale_or_incompatible_preflight
                     datetime.fromtimestamp(1, timezone.utc),
                     evidence.details,
                 )
+            if failure == "simulated":
+                return RestorePreflightEvidence(
+                    evidence.verified,
+                    True,
+                    evidence.observed_at,
+                    evidence.details,
+                )
             details = dict(evidence.details)
-            details["instance_id"] = "different-target"
+            if failure == "wrong_identity":
+                details["instance_id"] = "different-target"
+            else:
+                details["recovery_pending"] = True
             return RestorePreflightEvidence(
                 evidence.verified,
                 evidence.simulated,
@@ -654,8 +669,9 @@ def test_restore_context_factory_fails_closed_on_stale_or_incompatible_preflight
     assert calls == []
 
 
+@pytest.mark.parametrize("destination_empty", [True, False])
 def test_validation_proxy_keeps_validate_and_approve_in_same_context(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, destination_empty,
 ):
     _, members = fake_docker_inspect(monkeypatch)
     actions = []
@@ -710,7 +726,7 @@ def test_validation_proxy_keeps_validate_and_approve_in_same_context(
     factory = RestoreContextValidationFactory(
         context(), python="/venv/bin/python", repository_root=tmp_path,
         operator_uid=1000, operator_gid=1000,
-        **validation_factory(tmp_path),
+        **validation_factory(tmp_path, destination_empty=destination_empty),
     )
     target = {
         "uri": "mongodb://restore:secret@10.0.0.2:27017/db",
