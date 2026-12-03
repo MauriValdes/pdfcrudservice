@@ -24,8 +24,69 @@ from src.maintenance.restore_validation import (
 )
 from src.maintenance.restore_context import RestoreContext
 from src.maintenance.backup_dump import _sanitize_diagnostic
+from src.maintenance.offline_maintenance import read_journal
 
 logger = logging.getLogger(__name__)
+
+
+def _restore_recovery_pending(evidence_path: str | Path, target: dict) -> bool:
+    """Derive the recovery gate from matching durable evidence and journal."""
+    evidence_path = Path(evidence_path)
+    journal_path = evidence_path.with_suffix(evidence_path.suffix + ".journal.jsonl")
+    try:
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+        records = read_journal(journal_path)
+    except (OSError, ValueError, RuntimeError):
+        return True
+    run_id = target.get("restore_run_id")
+    if (
+        not isinstance(evidence, dict)
+        or evidence.get("status") != "completed"
+        or evidence.get("processing_enabled") is not False
+        or evidence.get("restore_run_id") != run_id
+        or evidence.get("target_instance_id") != target.get("instance_id")
+        or evidence.get("database") != target.get("database")
+        or evidence.get("backup") != target.get("backup")
+        or evidence.get("sha256") != target.get("backup_sha256")
+        or evidence.get("restore_lock_path")
+        != str(Path(target.get("restore_lock_path", "")).resolve())
+        or not isinstance(run_id, str)
+        or not run_id
+    ):
+        return True
+    starts = [
+        record for record in records
+        if record.get("event") == "run_started"
+        and record.get("operation") == "isolated_restore"
+    ]
+    matching_starts = [record for record in starts if record.get("run_id") == run_id]
+    completions = [
+        record for record in records
+        if record.get("event") == "restore_completed"
+        and record.get("run_id") == run_id
+    ]
+    if (
+        not starts
+        or starts[-1].get("run_id") != run_id
+        or len(matching_starts) != 1
+        or len(completions) != 1
+        or completions[0].get("target_instance_id") != target.get("instance_id")
+        or completions[0].get("database") != target.get("database")
+        or completions[0].get("backup") != target.get("backup")
+        or completions[0].get("backup_sha256") != target.get("backup_sha256")
+        or completions[0].get("sequence", -1)
+        <= matching_starts[0].get("sequence", -1)
+        or any(
+            record.get("run_id") == run_id
+            and record.get("event") in {
+                "restore_termination_unconfirmed",
+                "restore_evidence_write_failed",
+            }
+            for record in records
+        )
+    ):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -295,6 +356,11 @@ class RestoreContextValidationFactory:
         if parsed_source.port:
             expected_restore_endpoint += f":{parsed_source.port}"
         details = normalized_preflight
+        reported_recovery_pending = details.get("recovery_pending")
+        if type(reported_recovery_pending) is not bool:
+            details["recovery_pending"] = _restore_recovery_pending(
+                self.evidence_path, target
+            )
         expected_facts = {
             "instance_id": target["instance_id"],
             "database": target["database"],

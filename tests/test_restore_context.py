@@ -19,8 +19,10 @@ from src.maintenance.restore_runtime import (
     RestorePreflightEvidence,
     RestoreContext,
     RestoreContextValidationFactory,
+    _restore_recovery_pending,
 )
 from src.maintenance.restore_validation import RestoreValidationError
+from src.maintenance.offline_maintenance import DurableJournal, Phase
 
 
 def context():
@@ -114,6 +116,51 @@ def validation_factory(tmp_path, *, destination_empty=True):
         "read_only_uri": "mongodb://audit:readonly@10.0.0.2:27017/db?authSource=db",
         "read_only_role": "pdf_restore_readonly",
     }
+
+
+def test_restore_recovery_pending_requires_matching_completed_durable_run(tmp_path):
+    evidence_path = tmp_path / "restore-evidence.json"
+    journal_path = evidence_path.with_suffix(".json.journal.jsonl")
+    target = {
+        "instance_id": "target-id",
+        "database": "db",
+        "backup": "published-backup",
+        "backup_sha256": "a" * 64,
+        "restore_run_id": "restore-run",
+        "restore_lock_path": str((tmp_path / "restore.lock").resolve()),
+        "processing_enabled": False,
+    }
+    evidence_path.write_text(json.dumps({
+        "status": "completed",
+        "target_instance_id": target["instance_id"],
+        "database": target["database"],
+        "backup": target["backup"],
+        "sha256": target["backup_sha256"],
+        "restore_run_id": target["restore_run_id"],
+        "restore_lock_path": target["restore_lock_path"],
+        "processing_enabled": False,
+    }))
+    journal = DurableJournal(journal_path)
+    journal.append(
+        "restore-run", Phase.PREFLIGHT, "run_started",
+        operation="isolated_restore",
+    )
+    journal.append(
+        "restore-run", Phase.PREFLIGHT, "restore_completed",
+        target_instance_id="target-id",
+        database="db",
+        backup="published-backup",
+        backup_sha256="a" * 64,
+    )
+
+    assert _restore_recovery_pending(evidence_path, target) is False
+    assert _restore_recovery_pending(evidence_path, {**target, "backup_sha256": "b" * 64}) is True
+
+    journal.append(
+        "later-run", Phase.PREFLIGHT, "run_started",
+        operation="isolated_restore",
+    )
+    assert _restore_recovery_pending(evidence_path, target) is True
 
 
 def restore_component(tmp_path):
