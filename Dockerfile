@@ -6,6 +6,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 # 3. Establecemos la carpeta de trabajo dentro del contenedor 📁
 WORKDIR /app
+ENV UV_CACHE_DIR=/tmp/uv-cache
 
 # 4. Copiamos los archivos de configuración de dependencias primero
 # Esto ayuda a que Docker cachee las instalaciones y sea más rápido

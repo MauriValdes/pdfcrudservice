@@ -2609,6 +2609,7 @@ def _ceil_bson_utc(value):
 @pytest.mark.asyncio
 async def test_circuit_rejection_releases_without_read_authorization_or_http(
     monkeypatch,
+    caplog,
     rejection,
     clock_value,
     poll_interval,
@@ -2618,7 +2619,10 @@ async def test_circuit_rejection_releases_without_read_authorization_or_http(
     _run_inline(monkeypatch, processor)
     now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
     monkeypatch.setattr(processor, "_utc_now", lambda: now, raising=False)
-    document = _document(attempt_count=3)
+    document = _document(
+        attempt_count=3,
+        correlation_id="breaker-rejection-correlation",
+    )
     repository, gridfs, ms2 = _dependencies()
     clock = _FakeMonotonicClock()
     breaker = _open_breaker(clock)
@@ -2627,15 +2631,16 @@ async def test_circuit_rejection_releases_without_read_authorization_or_http(
         probe = breaker.admit()
         assert isinstance(probe, Admitted)
 
-    outcome = await _process(
-        processor,
-        document,
-        processing_repository=repository,
-        gridfs_repository=gridfs,
-        ms2_client=ms2,
-        circuit_breaker=breaker,
-        circuit_breaker_busy_retry_seconds=poll_interval,
-    )
+    with caplog.at_level(logging.INFO, logger=processor.__name__):
+        outcome = await _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+            circuit_breaker=breaker,
+            circuit_breaker_busy_retry_seconds=poll_interval,
+        )
 
     assert outcome is processor.ProcessingResult.CIRCUIT_BREAKER_RELEASED
     gridfs.read.assert_not_awaited()
@@ -2653,6 +2658,20 @@ async def test_circuit_rejection_releases_without_read_authorization_or_http(
     )
     assert args[5] == _ceil_bson_utc(now + timedelta(seconds=delay))
     repository.fail_exhausted_processing.assert_not_awaited()
+    rejected_events = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "worker.circuit_breaker.rejected"
+    ]
+    assert len(rejected_events) == 1
+    event = rejected_events[0]
+    assert event.correlation_id_hash == hashlib.sha256(
+        b"breaker-rejection-correlation"
+    ).hexdigest()
+    assert event.reason == (
+        "half_open_busy" if rejection == "half-open-busy" else "open"
+    )
+    assert "breaker-rejection-correlation" not in caplog.text
     if rejection == "half-open-busy":
         assert breaker.state is CircuitBreakerState.HALF_OPEN
     else:
