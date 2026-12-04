@@ -1,6 +1,7 @@
 """Lease heartbeat supervision for a claimed document operation."""
 
 import asyncio
+import logging
 import math
 from dataclasses import dataclass
 from numbers import Real
@@ -17,11 +18,13 @@ from pymongo.errors import (
 )
 
 from src.core.exceptions import DatabaseUnavailableError
+from src.core.request_correlation import correlation_id_hash
 from src.models.document import DocumentModel
 from src.repository.processing_repository import ProcessingRepository
 from src.worker.exceptions import ProcessingLeaseLostError
 
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
 _PROCESSING_LEASE_SECONDS = 60.0
@@ -153,6 +156,19 @@ async def run_with_heartbeat(
     document_id = getattr(document, "id", None)
     worker_id = getattr(document, "worker_id", None)
     fencing_token = getattr(document, "fencing_token", None)
+    processing_cycle_id = getattr(document, "processing_cycle_id", None)
+
+    def log_lease_event(event: str, *, error: BaseException | None = None) -> None:
+        fields = {
+            "event": event,
+            "correlation_id_hash": correlation_id_hash(),
+            "document_id": document_id,
+            "processing_cycle_id": processing_cycle_id,
+            "worker_id": worker_id,
+        }
+        if error is not None:
+            fields["error_code"] = type(error).__name__
+        logger.info("Processing lease event", extra=fields)
 
     if not isinstance(document_id, str):
         raise TypeError("document.id must be a string")
@@ -198,8 +214,13 @@ async def run_with_heartbeat(
                 )
         except BaseException as error:
             coordinator.finish_renewal(error)
+            log_lease_event("worker.lease.renewal_failed", error=error)
             raise
         coordinator.finish_renewal(result)
+        if result:
+            log_lease_event("worker.lease.renewed")
+        else:
+            log_lease_event("worker.lease.lost")
         return result
 
     is_current_owner = await renew_lease()
@@ -242,6 +263,7 @@ async def run_with_heartbeat(
                 raise
             except Exception as error:
                 coordinator.finish_renewal(error)
+                log_lease_event("worker.lease.renewal_failed", error=error)
                 if (
                     coordinator.transition_in_progress
                     and _is_deferred_renewal_error(error)
@@ -257,6 +279,10 @@ async def run_with_heartbeat(
                 raise
 
             coordinator.finish_renewal(is_current_owner)
+            if is_current_owner:
+                log_lease_event("worker.lease.renewed")
+            else:
+                log_lease_event("worker.lease.lost")
             if not is_current_owner:
                 if coordinator.transition_in_progress:
                     assert operation_task is not None

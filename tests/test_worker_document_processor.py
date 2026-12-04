@@ -2775,13 +2775,14 @@ async def test_circuit_release_persistence_errors_propagate_without_compensation
 )
 @pytest.mark.asyncio
 async def test_half_open_ms2_outcome_resolves_breaker_before_document_write(
-    monkeypatch, outcome_kind, expected_state
+    monkeypatch, caplog, outcome_kind, expected_state
 ):
     processor = _load_processor()
     _run_inline(monkeypatch, processor)
     now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
     _freeze_retry_clock(monkeypatch, processor, now)
     document = _document(
+        correlation_id="breaker-transition-correlation",
         processing_cycle_started_at=now - timedelta(minutes=1)
     )
     repository, gridfs, ms2 = _dependencies()
@@ -2794,15 +2795,16 @@ async def test_half_open_ms2_outcome_resolves_breaker_before_document_write(
     elif outcome_kind == "neutral-failure":
         ms2.extract.side_effect = MS2HTTPError(400, "permanent_input", None)
 
-    outcome = await _process(
-        processor,
-        document,
-        processing_repository=repository,
-        gridfs_repository=gridfs,
-        ms2_client=ms2,
-        circuit_breaker=breaker,
-        circuit_breaker_busy_retry_seconds=1.0,
-    )
+    with caplog.at_level(logging.INFO, logger=processor.__name__):
+        outcome = await _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+            circuit_breaker=breaker,
+            circuit_breaker_busy_retry_seconds=1.0,
+        )
 
     assert breaker.state is expected_state
     ms2.extract.assert_awaited_once()
@@ -2815,6 +2817,25 @@ async def test_half_open_ms2_outcome_resolves_breaker_before_document_write(
     else:
         assert outcome is processor.ProcessingResult.FAILED_PERMANENT
         repository.fail_processing.assert_awaited_once()
+    transitions = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None)
+        == "worker.circuit_breaker.transition"
+    ]
+    expected_edges = [("open", "half_open")]
+    if outcome_kind == "success":
+        expected_edges.append(("half_open", "closed"))
+    elif outcome_kind == "eligible-failure":
+        expected_edges.append(("half_open", "open"))
+    assert [
+        (record.state_from, record.state_to) for record in transitions
+    ] == expected_edges
+    expected_hash = hashlib.sha256(
+        b"breaker-transition-correlation"
+    ).hexdigest()
+    assert all(record.correlation_id_hash == expected_hash for record in transitions)
+    assert "breaker-transition-correlation" not in caplog.text
 
 
 @pytest.mark.asyncio

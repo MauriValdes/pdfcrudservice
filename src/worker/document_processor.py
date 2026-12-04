@@ -40,6 +40,7 @@ from src.repository.processing_repository import (
 from src.worker.circuit_breaker import (
     Admitted,
     CircuitBreaker,
+    CircuitBreakerState,
     Rejected,
     RejectionReason,
 )
@@ -251,6 +252,30 @@ def resolve_processing_correlation(
             )
         ),
         "legacy_processing",
+    )
+
+
+def _log_breaker_transition(
+    *,
+    previous: CircuitBreakerState,
+    current: CircuitBreakerState,
+    document: DocumentModel,
+    reason: str,
+) -> None:
+    if previous is current:
+        return
+    _logger.warning(
+        "Worker circuit breaker state changed",
+        extra={
+            "event": "worker.circuit_breaker.transition",
+            "correlation_id_hash": correlation_id_hash(),
+            "document_id": document.id,
+            "processing_cycle_id": document.processing_cycle_id,
+            "worker_id": document.worker_id,
+            "state_from": previous.value,
+            "state_to": current.value,
+            "reason": reason,
+        },
     )
 
 
@@ -542,8 +567,27 @@ async def _process_claimed_document(
         permit_pending = False
         primary_error = False
         try:
+            previous_state = circuit_breaker.state
             admission = circuit_breaker.admit()
+            _log_breaker_transition(
+                previous=previous_state,
+                current=circuit_breaker.state,
+                document=document,
+                reason="probe_window_elapsed",
+            )
             if isinstance(admission, Rejected):
+                _logger.info(
+                    "Worker circuit breaker rejected an MS2 call",
+                    extra={
+                        "event": "worker.circuit_breaker.rejected",
+                        "correlation_id_hash": correlation_id_hash(),
+                        "document_id": document_id,
+                        "processing_cycle_id": processing_cycle_id,
+                        "worker_id": worker_id,
+                        "state": admission.state.value,
+                        "reason": admission.reason.value,
+                    },
+                )
                 if admission.reason is RejectionReason.OPEN:
                     delay = max(
                         admission.retry_after_seconds or 0.0,
@@ -684,16 +728,30 @@ async def _process_claimed_document(
                 category = classify_ms2_error(error)
                 if category is None:
                     raise
+                previous_state = circuit_breaker.state
                 circuit_breaker.record_error(permit, category)
                 permit_pending = False
+                _log_breaker_transition(
+                    previous=previous_state,
+                    current=circuit_breaker.state,
+                    document=document,
+                    reason=category.code,
+                )
                 return await persist_classified_error(
                     error,
                     category,
                     attempt_number,
                 )
             else:
+                previous_state = circuit_breaker.state
                 circuit_breaker.record_success(permit)
                 permit_pending = False
+                _log_breaker_transition(
+                    previous=previous_state,
+                    current=circuit_breaker.state,
+                    document=document,
+                    reason="probe_succeeded",
+                )
 
             resolution = await resolve_transition(
                 "complete_processing",

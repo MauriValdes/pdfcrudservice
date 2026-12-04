@@ -1,6 +1,8 @@
 """RED tests for the claimed-document heartbeat supervisor."""
 
 import asyncio
+import hashlib
+import logging
 from datetime import datetime, timezone
 import math
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ from pymongo.errors import PyMongoError
 from src.core.exceptions import DatabaseUnavailableError
 from src.models.document import DocumentModel, DocumentStatus
 from src.worker.exceptions import ProcessingLeaseLostError
+from src.core.request_correlation import reset_correlation_id, set_correlation_id
 
 
 LEASE_SECONDS = 60.0
@@ -96,6 +99,83 @@ async def test_initial_renewal_precedes_single_operation_and_returns_original_re
         document.worker_id,
         document.fencing_token,
     )
+
+
+@pytest.mark.asyncio
+async def test_lease_renewal_emits_structured_hash_correlated_event(caplog):
+    from src.worker.heartbeat import run_with_heartbeat
+
+    correlation_id = "worker-lease-event-correlation"
+    token = set_correlation_id(correlation_id)
+    caplog.set_level(logging.INFO)
+    document = _document()
+
+    async def renew_lease(*_args):
+        return True
+
+    async def operation():
+        return "ok"
+
+    repository = _repository(renew_lease)
+    try:
+        assert await run_with_heartbeat(
+            document,
+            processing_repository=repository,
+            operation=operation,
+        ) == "ok"
+    finally:
+        reset_correlation_id(token)
+
+    lease_records = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "worker.lease.renewed"
+    ]
+    assert len(lease_records) >= 1
+    assert all(
+        record.correlation_id_hash
+        == hashlib.sha256(correlation_id.encode()).hexdigest()
+        for record in lease_records
+    )
+    assert correlation_id not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_lease_loss_emits_structured_event_without_sensitive_exception(caplog):
+    from src.worker.heartbeat import run_with_heartbeat
+
+    correlation_id = "worker-lease-lost-correlation"
+    token = set_correlation_id(correlation_id)
+    caplog.set_level(logging.INFO)
+    document = _document()
+
+    async def reject_renewal(*_args):
+        return False
+
+    async def operation():
+        pytest.fail("operation must not start after lease loss")
+
+    repository = _repository(reject_renewal)
+    try:
+        with pytest.raises(ProcessingLeaseLostError):
+            await run_with_heartbeat(
+                document,
+                processing_repository=repository,
+                operation=operation,
+            )
+    finally:
+        reset_correlation_id(token)
+
+    lease_records = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "worker.lease.lost"
+    ]
+    assert len(lease_records) == 1
+    assert lease_records[0].correlation_id_hash == hashlib.sha256(
+        correlation_id.encode()
+    ).hexdigest()
+    assert correlation_id not in caplog.text
 
 
 @pytest.mark.asyncio
