@@ -95,14 +95,16 @@ def test_module_entrypoint_uses_logging_and_never_imports_runtime_services(
     settings_module = importlib.import_module(
         "src.maintenance.maintenance_config"
     )
-    monkeypatch.setattr(settings_module, "MaintenanceSettings", lambda: type(
-        "Settings", (), {
-            "enabled": False,
-            "batch_size": 10,
-            "poll_interval_seconds": 1.0,
-            "operation_timeout_seconds": 1.0,
-        }
-    )())
+    class Settings:
+        enabled = False
+        batch_size = 10
+        poll_interval_seconds = 1.0
+        operation_timeout_seconds = 1.0
+
+        def __init__(self):
+            pass
+
+    monkeypatch.setattr(settings_module, "MaintenanceSettings", Settings)
     logging_setup = Mock()
     monkeypatch.setitem(
         sys.modules,
