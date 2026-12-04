@@ -17,6 +17,9 @@ RUN uv sync --frozen --no-cache --no-dev --no-install-project
 # 6. Copiamos todo el resto del código de tu carpeta src
 COPY src/ ./src/
 
+# API, worker and maintenance entrypoints share this non-root runtime image.
+USER 10001:10001
+
 # 7. Exponemos el puerto donde corre FastAPI
 EXPOSE 8000
 
