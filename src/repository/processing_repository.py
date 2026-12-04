@@ -1,22 +1,36 @@
 import asyncio
+import hashlib
 import math
+from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from numbers import Real
 from uuid import uuid4
 
 from bson import ObjectId
-from pymongo import ASCENDING, ReturnDocument
+from pymongo import ASCENDING, ReturnDocument, timeout as pymongo_timeout
 from pymongo.errors import (
     AutoReconnect,
     ConnectionFailure,
     NetworkTimeout,
+    PyMongoError,
     ServerSelectionTimeoutError,
+    WTimeoutError,
+    WriteConcernError,
 )
+from gridfs.errors import NoFile
 
 from src.config.config import settings
 from src.core.exceptions import DatabaseUnavailableError
+from src.core.request_correlation import is_valid_correlation_id
 from src.models.document import DocumentModel
+from src.repository.cycle_history import (
+    ProcessingCycleHistoryTooLargeError,
+    append_processing_cycle_history,
+    build_processing_cycle_history_entry,
+)
+from src.repository.gridfs_repository import GridFSRepository
 
 
 _UNAVAILABLE_ERRORS = (
@@ -42,6 +56,7 @@ _TRANSITION_OBSERVATION_FIELDS = (
     "next_retry_at",
 )
 _MAX_BSON_INT64 = 2**63 - 1
+_MANUAL_RETRY_OBSERVATION_TIMEOUT_SECONDS = 0.25
 
 
 class RetryTimestampExpiredError(ValueError):
@@ -52,6 +67,29 @@ class CleanupConfirmation(Enum):
     CONFIRMED = "confirmed"
     ALREADY_CONFIRMED = "already_confirmed"
     STALE = "stale"
+
+
+class ManualRetryResolution(Enum):
+    """Distinguish an acknowledged retry from an observed uncertain write."""
+
+    ACKNOWLEDGED = "ACKNOWLEDGED"
+    OBSERVED_UNCONFIRMED = "OBSERVED_UNCONFIRMED"
+    GUARD_REJECTED = "GUARD_REJECTED"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class ManualRetryAcknowledgement:
+    """An acknowledged manual retry and the exact cycle created by its write."""
+
+    processing_cycle_id: str
+    resolution: ManualRetryResolution = field(
+        default=ManualRetryResolution.ACKNOWLEDGED,
+        init=False,
+    )
+
+
+ManualRetryResult = ManualRetryResolution | ManualRetryAcknowledgement
 
 
 def _validated_cleanup_arguments(
@@ -184,6 +222,45 @@ _FAILURE_PUBLIC_MESSAGES = {
     "ms2_http_unclassified": _TECHNICAL_FAILURE_PUBLIC_MESSAGE,
     "pdf_original_missing": _TECHNICAL_FAILURE_PUBLIC_MESSAGE,
 }
+
+_MANUAL_RETRYABLE_FAILURE_CODES = frozenset(
+    {"attempts_exhausted", "cycle_window_exhausted"}
+)
+_AMBIGUOUS_WRITE_ERRORS = (
+    AutoReconnect,
+    ConnectionFailure,
+    NetworkTimeout,
+    ServerSelectionTimeoutError,
+    WTimeoutError,
+    WriteConcernError,
+)
+_MANUAL_RETRY_SNAPSHOT_FIELDS = (
+    "status",
+    "processing_cycle_id",
+    "processing_cycle_started_at",
+    "processing_cycle_history",
+    "attempt_count",
+    "last_attempt_at",
+    "last_error",
+    "failed_at",
+    "error_message",
+    "completed_at",
+    "next_retry_at",
+    "content",
+    "page_count",
+    "file_id",
+    "checksum",
+    "size_bytes",
+    "original_cleanup_status",
+    "original_deleted_at",
+    "worker_id",
+    "lease_until",
+    "heartbeat_at",
+    "fencing_token",
+    "correlation_id",
+    "processing_correlation_id",
+    "updated_at",
+)
 
 _EXHAUSTION_PUBLIC_MESSAGES = {
     "attempts_exhausted": "Se agotaron los intentos de procesamiento.",
@@ -429,12 +506,44 @@ def _cycle_eligibility_expression(now: datetime) -> dict:
     }
 
 
+def _manual_retry_snapshot_guards(document: dict) -> list[dict]:
+    """Require the relevant failed-cycle snapshot to remain byte-value stable."""
+    guards = []
+    for field in _MANUAL_RETRY_SNAPSHOT_FIELDS:
+        field_type = {"$type": f"${field}"}
+        if field not in document:
+            guards.append({"$eq": [field_type, "missing"]})
+        else:
+            guards.extend(
+                [
+                    {"$ne": [field_type, "missing"]},
+                    {"$eq": [f"${field}", {"$literal": document[field]}]},
+                ]
+            )
+    return guards
+
+
+def _as_utc_datetime(value: object) -> datetime | None:
+    if not isinstance(value, _DATETIME_TYPE):
+        return None
+    try:
+        if value.tzinfo is None or value.utcoffset() is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    except (OverflowError, TypeError, ValueError):
+        return None
+
+
 class ProcessingRepository:
     """Persistencia de las operaciones de propiedad de los trabajos."""
 
-    def __init__(self, db):
+    def __init__(self, db, *, collection_name: str | None = None):
+        if collection_name is not None and (
+            not isinstance(collection_name, str) or not collection_name.strip()
+        ):
+            raise ValueError("collection_name must be a non-empty string")
         self.db = db
-        self.collection = db[settings.mongo_collection]
+        self.collection = db[collection_name or settings.mongo_collection]
 
     async def claim_pending(
         self,
@@ -1094,6 +1203,210 @@ class ProcessingRepository:
             raise DatabaseUnavailableError() from error
 
         return result.matched_count == 1
+
+    async def retry_failed_document(
+        self,
+        document_id: str,
+        administrative_correlation_id: str,
+        *,
+        gridfs_repository: GridFSRepository | None = None,
+    ) -> ManualRetryResult:
+        """Start one new cycle if a failed document and its original are eligible.
+
+        A successful write acknowledgement returns its exact cycle ID and
+        ``ACKNOWLEDGED`` resolution. A
+        readback after an ambiguous write can only return
+        ``OBSERVED_UNCONFIRMED``; it never upgrades an observation to an ACK.
+        Ineligible/stale snapshots return ``GUARD_REJECTED`` and unresolved
+        ambiguous writes return ``UNKNOWN``. The write is never repeated.
+        """
+        if not isinstance(document_id, str) or not ObjectId.is_valid(document_id):
+            raise ValueError("Identificador de documento inválido")
+        if not is_valid_correlation_id(administrative_correlation_id):
+            raise ValueError("Identificador de correlación administrativa inválido")
+
+        object_id = ObjectId(document_id)
+        try:
+            snapshot = await self.collection.find_one({"_id": object_id})
+        except _UNAVAILABLE_ERRORS as error:
+            raise DatabaseUnavailableError() from error
+        if snapshot is None:
+            return ManualRetryResolution.GUARD_REJECTED
+        snapshot = dict(snapshot)
+
+        now_value = datetime.now(timezone.utc)
+        now = now_value.replace(microsecond=(now_value.microsecond // 1000) * 1000)
+        cycle_started_at = _as_utc_datetime(
+            snapshot.get("processing_cycle_started_at")
+        )
+        failed_at = _as_utc_datetime(snapshot.get("failed_at"))
+        if (
+            snapshot.get("status") != "failed"
+            or not isinstance(snapshot.get("processing_cycle_id"), str)
+            or not snapshot["processing_cycle_id"]
+            or cycle_started_at is None
+            or cycle_started_at > now
+            or failed_at is None
+            or failed_at > now
+            or not isinstance(snapshot.get("last_error"), str)
+            or snapshot["last_error"] not in _MANUAL_RETRYABLE_FAILURE_CODES
+            or not isinstance(snapshot.get("attempt_count"), int)
+            or isinstance(snapshot.get("attempt_count"), bool)
+            or not 0 <= snapshot["attempt_count"] <= 5
+            or (
+                snapshot["last_error"] == "attempts_exhausted"
+                and snapshot["attempt_count"] != 5
+            )
+            or not isinstance(snapshot.get("file_id"), ObjectId)
+            or not isinstance(snapshot.get("checksum"), str)
+            or len(snapshot["checksum"]) != 64
+            or not isinstance(snapshot.get("size_bytes"), int)
+            or isinstance(snapshot.get("size_bytes"), bool)
+            or snapshot["size_bytes"] <= 0
+        ):
+            return ManualRetryResolution.GUARD_REJECTED
+
+        lease_until = snapshot.get("lease_until")
+        if lease_until is not None:
+            normalized_lease = _as_utc_datetime(lease_until)
+            if normalized_lease is None or normalized_lease > now:
+                return ManualRetryResolution.GUARD_REJECTED
+        if snapshot.get("original_cleanup_status") is not None:
+            return ManualRetryResolution.GUARD_REJECTED
+        if snapshot.get("original_deleted_at") is not None:
+            return ManualRetryResolution.GUARD_REJECTED
+        if snapshot.get("completed_at") is not None:
+            return ManualRetryResolution.GUARD_REJECTED
+        updated_at = snapshot.get("updated_at")
+        if updated_at is not None:
+            normalized_updated_at = _as_utc_datetime(updated_at)
+            if normalized_updated_at is None:
+                return ManualRetryResolution.GUARD_REJECTED
+        else:
+            normalized_updated_at = now
+
+        gridfs = gridfs_repository or GridFSRepository(self.db)
+        try:
+            original_pdf = await gridfs.read(snapshot["file_id"])
+        except NoFile:
+            return ManualRetryResolution.GUARD_REJECTED
+        except _UNAVAILABLE_ERRORS as error:
+            raise DatabaseUnavailableError() from error
+        if (
+            not isinstance(original_pdf, bytes)
+            or not original_pdf.startswith(b"%PDF-")
+            or len(original_pdf) != snapshot["size_bytes"]
+            or hashlib.sha256(original_pdf).hexdigest() != snapshot["checksum"]
+        ):
+            return ManualRetryResolution.GUARD_REJECTED
+
+        cycle_started_value = datetime.now(timezone.utc)
+        cycle_started_at = cycle_started_value.replace(
+            microsecond=(cycle_started_value.microsecond // 1000) * 1000
+        )
+        cycle_id = str(uuid4())
+        fencing_token = str(uuid4())
+        cycle_entry = build_processing_cycle_history_entry(snapshot)
+        candidate = deepcopy(snapshot)
+        unset_fields = (
+            "worker_id",
+            "lease_until",
+            "heartbeat_at",
+            "last_attempt_at",
+            "last_error",
+            "failed_at",
+            "completed_at",
+            "next_retry_at",
+            "error_message",
+            "content",
+            "page_count",
+        )
+        for field in unset_fields:
+            candidate.pop(field, None)
+        candidate.update(
+            {
+                "status": "pending",
+                "processing_cycle_id": cycle_id,
+                "processing_cycle_started_at": cycle_started_at,
+                "attempt_count": 0,
+                "processing_correlation_id": administrative_correlation_id,
+                "fencing_token": fencing_token,
+                "updated_at": max(normalized_updated_at, cycle_started_at),
+            }
+        )
+        candidate = append_processing_cycle_history(candidate, cycle_entry)
+
+        query = {
+            "_id": object_id,
+            "status": "failed",
+            "$expr": {"$and": _manual_retry_snapshot_guards(snapshot)},
+        }
+        update = {
+            "$set": {
+                "status": "pending",
+                "processing_cycle_id": cycle_id,
+                "processing_cycle_started_at": cycle_started_at,
+                "attempt_count": 0,
+                "processing_correlation_id": administrative_correlation_id,
+                "fencing_token": fencing_token,
+                "updated_at": candidate["updated_at"],
+                "processing_cycle_history": candidate["processing_cycle_history"],
+            },
+            "$unset": {field: "" for field in unset_fields},
+        }
+
+        try:
+            result = await self.collection.update_one(query, update, upsert=False)
+        except Exception as error:
+            ambiguous = isinstance(error, _AMBIGUOUS_WRITE_ERRORS) or (
+                isinstance(error, (PyMongoError, TimeoutError))
+                and getattr(error, "timeout", False)
+            )
+            if not ambiguous:
+                raise
+            try:
+                timeout = _MANUAL_RETRY_OBSERVATION_TIMEOUT_SECONDS
+                timeout_ms = max(1, math.ceil(timeout * 1000))
+                projection = {field: 1 for field in _MANUAL_RETRY_SNAPSHOT_FIELDS}
+                projection.update(
+                    {
+                        "_id": 1,
+                        "status": 1,
+                        "processing_cycle_id": 1,
+                        "attempt_count": 1,
+                        "processing_correlation_id": 1,
+                        "correlation_id": 1,
+                        "processing_cycle_history": 1,
+                    }
+                )
+                with pymongo_timeout(timeout):
+                    async with asyncio.timeout(timeout):
+                        observed = await self.collection.find_one(
+                            {"_id": object_id},
+                            projection,
+                            max_time_ms=timeout_ms,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return ManualRetryResolution.UNKNOWN
+            if (
+                observed is not None
+                and observed.get("status") == "pending"
+                and observed.get("processing_cycle_id") == cycle_id
+                and observed.get("attempt_count") == 0
+                and observed.get("processing_correlation_id")
+                == administrative_correlation_id
+                and observed.get("correlation_id") == snapshot.get("correlation_id")
+                and observed.get("processing_cycle_history")
+                == candidate["processing_cycle_history"]
+            ):
+                return ManualRetryResolution.OBSERVED_UNCONFIRMED
+            return ManualRetryResolution.UNKNOWN
+
+        if result.matched_count == 1:
+            return ManualRetryAcknowledgement(processing_cycle_id=cycle_id)
+        return ManualRetryResolution.GUARD_REJECTED
 
     async def fail_processing(
         self,

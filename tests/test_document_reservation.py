@@ -88,6 +88,7 @@ async def test_reserve_document_success(repo_with_mocks):
     assert inserted_document["upload_owner_id"] is None
     assert inserted_document["upload_lease_until"] is None
     assert inserted_document["upload_fencing_token"] is None
+    assert "processing_correlation_id" not in inserted_document
 
 
 @pytest.mark.asyncio

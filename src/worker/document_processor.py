@@ -6,6 +6,7 @@ import math
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from numbers import Real
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from bson import ObjectId
 from gridfs.errors import NoFile
@@ -21,6 +22,14 @@ from pymongo.errors import (
 )
 
 from src.core.exceptions import DatabaseUnavailableError
+from src.core.request_correlation import (
+    correlation_id_hash,
+    get_correlation_id,
+    is_valid_correlation_id,
+    reset_correlation_id,
+    sanitize_exception_for_outer_logging,
+    set_correlation_id,
+)
 from src.database.mongodb import is_recoverable_mongo_error
 from src.models.document import DocumentModel
 from src.repository.gridfs_repository import GridFSRepository
@@ -31,6 +40,7 @@ from src.repository.processing_repository import (
 from src.worker.circuit_breaker import (
     Admitted,
     CircuitBreaker,
+    CircuitBreakerState,
     Rejected,
     RejectionReason,
 )
@@ -121,6 +131,155 @@ class ProcessingResult(Enum):
 
 
 async def process_claimed_document(
+    document: DocumentModel,
+    *,
+    processing_repository: ProcessingRepository,
+    gridfs_repository: GridFSRepository,
+    ms2_client: MS2Client,
+    circuit_breaker: CircuitBreaker,
+    circuit_breaker_busy_retry_seconds: float,
+    database_unavailable_event: asyncio.Event | None = None,
+) -> ProcessingResult:
+    """Scope processing correlation and emit lifecycle events for one claim."""
+    document_id = document.id
+    processing_cycle_id = document.processing_cycle_id
+    if not isinstance(document_id, str) or not document_id:
+        raise ValueError("document.id must be a non-empty string")
+    if not isinstance(processing_cycle_id, str) or not processing_cycle_id:
+        raise ValueError("document.processing_cycle_id must be a non-empty string")
+
+    processing_correlation_id, correlation_source = resolve_processing_correlation(
+        document_id,
+        processing_cycle_id,
+        document.correlation_id,
+        document.processing_correlation_id,
+    )
+    token = set_correlation_id(processing_correlation_id)
+    fields = {
+        "event": "document.processing.started",
+        "correlation_id_hash": correlation_id_hash(processing_correlation_id),
+        "correlation_source": correlation_source,
+        "document_id": document_id,
+        "processing_cycle_id": processing_cycle_id,
+        "worker_id": document.worker_id,
+    }
+    _logger.info("Document processing started", extra=fields)
+    try:
+        result = await _process_claimed_document(
+            document,
+            processing_repository=processing_repository,
+            gridfs_repository=gridfs_repository,
+            ms2_client=ms2_client,
+            circuit_breaker=circuit_breaker,
+            circuit_breaker_busy_retry_seconds=circuit_breaker_busy_retry_seconds,
+            database_unavailable_event=database_unavailable_event,
+        )
+    except asyncio.CancelledError:
+        _logger.info(
+            "Document processing cancelled",
+            extra={**fields, "event": "document.processing.cancelled"},
+        )
+        raise
+    except Exception as error:
+        _logger.error(
+            "Document processing failed",
+            extra={
+                **fields,
+                "event": "document.processing.failed",
+                "error_code": type(error).__name__,
+            },
+        )
+        sanitize_exception_for_outer_logging(error)
+        raise
+    else:
+        result_event = (
+            "document.processing.retry_scheduled"
+            if result is ProcessingResult.RETRY_SCHEDULED
+            else "document.processing.completed"
+            if result is ProcessingResult.COMPLETED
+            else "document.processing.finished"
+        )
+        _logger.info(
+            "Document processing finished",
+            extra={
+                **fields,
+                "event": result_event,
+                "outcome": result.value,
+            },
+        )
+        return result
+    finally:
+        reset_correlation_id(token)
+
+
+def resolve_processing_correlation(
+    document_id: str,
+    processing_cycle_id: str,
+    correlation_id: str | None,
+    processing_correlation_id: str | None = None,
+) -> tuple[str, str]:
+    """Resolve durable reception correlation or deterministic legacy identity."""
+    if not isinstance(document_id, str) or not ObjectId.is_valid(document_id):
+        raise ValueError("document_id must be a canonical ObjectId")
+    if str(ObjectId(document_id)) != document_id:
+        raise ValueError("document_id must be a canonical ObjectId")
+    if not isinstance(processing_cycle_id, str):
+        raise ValueError("processing_cycle_id must be a canonical UUID")
+    try:
+        parsed_cycle_id = UUID(processing_cycle_id)
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError("processing_cycle_id must be a canonical UUID") from error
+    if str(parsed_cycle_id) != processing_cycle_id:
+        raise ValueError("processing_cycle_id must be a canonical UUID")
+
+    if correlation_id is not None and not is_valid_correlation_id(correlation_id):
+        raise ValueError("correlation_id does not follow the approved grammar")
+    if processing_correlation_id is not None and not is_valid_correlation_id(
+        processing_correlation_id
+    ):
+        raise ValueError(
+            "processing_correlation_id does not follow the approved grammar"
+        )
+    if processing_correlation_id is not None:
+        return processing_correlation_id, "manual_retry"
+    if correlation_id is not None:
+        return correlation_id, "reception"
+    return (
+        str(
+            uuid5(
+                NAMESPACE_URL,
+                f"pdf-processing:{document_id}:{processing_cycle_id}",
+            )
+        ),
+        "legacy_processing",
+    )
+
+
+def _log_breaker_transition(
+    *,
+    previous: CircuitBreakerState,
+    current: CircuitBreakerState,
+    document: DocumentModel,
+    reason: str,
+) -> None:
+    if previous is current:
+        return
+    _logger.warning(
+        "Worker circuit breaker state changed",
+        extra={
+            "event": "worker.circuit_breaker.transition",
+            "correlation_id_hash": correlation_id_hash(),
+            "document_id": document.id,
+            "processing_cycle_id": document.processing_cycle_id,
+            "worker_id": document.worker_id,
+            "state_from": previous.value,
+            "state_to": current.value,
+            "reason": reason,
+        },
+    )
+
+
+async def _process_claimed_document(
     document: DocumentModel,
     *,
     processing_repository: ProcessingRepository,
@@ -408,8 +567,27 @@ async def process_claimed_document(
         permit_pending = False
         primary_error = False
         try:
+            previous_state = circuit_breaker.state
             admission = circuit_breaker.admit()
+            _log_breaker_transition(
+                previous=previous_state,
+                current=circuit_breaker.state,
+                document=document,
+                reason="probe_window_elapsed",
+            )
             if isinstance(admission, Rejected):
+                _logger.info(
+                    "Worker circuit breaker rejected an MS2 call",
+                    extra={
+                        "event": "worker.circuit_breaker.rejected",
+                        "correlation_id_hash": correlation_id_hash(),
+                        "document_id": document_id,
+                        "processing_cycle_id": processing_cycle_id,
+                        "worker_id": worker_id,
+                        "state": admission.state.value,
+                        "reason": admission.reason.value,
+                    },
+                )
                 if admission.reason is RejectionReason.OPEN:
                     delay = max(
                         admission.retry_after_seconds or 0.0,
@@ -550,16 +728,30 @@ async def process_claimed_document(
                 category = classify_ms2_error(error)
                 if category is None:
                     raise
+                previous_state = circuit_breaker.state
                 circuit_breaker.record_error(permit, category)
                 permit_pending = False
+                _log_breaker_transition(
+                    previous=previous_state,
+                    current=circuit_breaker.state,
+                    document=document,
+                    reason=category.code,
+                )
                 return await persist_classified_error(
                     error,
                     category,
                     attempt_number,
                 )
             else:
+                previous_state = circuit_breaker.state
                 circuit_breaker.record_success(permit)
                 permit_pending = False
+                _log_breaker_transition(
+                    previous=previous_state,
+                    current=circuit_breaker.state,
+                    document=document,
+                    reason="probe_succeeded",
+                )
 
             resolution = await resolve_transition(
                 "complete_processing",
@@ -608,7 +800,27 @@ async def process_claimed_document(
             )
             if category.http_status is not None:
                 fields += f" http_status={category.http_status}"
-            _logger.error(fields)
+            _logger.error(
+                fields,
+                extra={
+                    "event": "worker.ms2.technical_failure",
+                    "correlation_id_hash": correlation_id_hash(),
+                    "correlation_source": (
+                        "reception"
+                        if snapshot.correlation_id is not None
+                        else "legacy_processing"
+                    ),
+                    "document_id": document_id,
+                    "processing_cycle_id": processing_cycle_id,
+                    "worker_id": worker_id,
+                    "error_code": category.code,
+                    **(
+                        {"http_status": category.http_status}
+                        if category.http_status is not None
+                        else {}
+                    ),
+                },
+            )
 
         if category.document_action in (
             DocumentAction.FAIL_INPUT,

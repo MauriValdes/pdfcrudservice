@@ -2,6 +2,7 @@ import pytest
 import datetime
 import asyncio
 import hashlib
+import os
 from unittest.mock import AsyncMock, MagicMock, call, patch
 from bson import ObjectId
 from fastapi.testclient import TestClient
@@ -575,15 +576,23 @@ async def test_concurrent_upload_same_pdf_real_mongodb():
         assert hashlib.sha256(stored_pdf).hexdigest() == checksum
         extraction_mock.assert_not_awaited()
 
-        indexes = await testing_db.db[settings.mongo_collection].list_indexes().to_list(
-            length=None
+        from motor.motor_asyncio import AsyncIOMotorClient
+        from src.config.config import MONGO_TEST_DATABASE
+
+        inspector_client = AsyncIOMotorClient(
+            os.environ["MONGO_TEST_INSPECTOR_URL"], serverSelectionTimeoutMS=5000
         )
-        unique_indexes = [
-            idx
-            for idx in indexes
-            if idx.get("name") == "checksum_unique" and idx.get("unique") is True
+        try:
+            indexes = await inspector_client[MONGO_TEST_DATABASE][
+                settings.mongo_collection
+            ].list_indexes().to_list(length=None)
+        finally:
+            inspector_client.close()
+        checksum_indexes = [
+            index for index in indexes if index.get("name") == "checksum_unique"
         ]
-        assert len(unique_indexes) == 1, "El índice checksum_unique no es único"
+        assert len(checksum_indexes) == 1
+        assert checksum_indexes[0].get("unique") is True
     finally:
         if override_installed:
             if previous_override is previous_override_marker:

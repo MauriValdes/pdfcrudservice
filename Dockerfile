@@ -6,6 +6,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 # 3. Establecemos la carpeta de trabajo dentro del contenedor 📁
 WORKDIR /app
+ENV UV_CACHE_DIR=/tmp/uv-cache
 
 # 4. Copiamos los archivos de configuración de dependencias primero
 # Esto ayuda a que Docker cachee las instalaciones y sea más rápido
@@ -16,6 +17,9 @@ RUN uv sync --frozen --no-cache --no-dev --no-install-project
 
 # 6. Copiamos todo el resto del código de tu carpeta src
 COPY src/ ./src/
+
+# API, worker and maintenance entrypoints share this non-root runtime image.
+USER 10001:10001
 
 # 7. Exponemos el puerto donde corre FastAPI
 EXPOSE 8000

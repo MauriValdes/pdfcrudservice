@@ -12,6 +12,6 @@ services:
   document-service:
     container_name: pdf_document_service
     ports:
-      - "${APP_PORT:-8000}:8000"
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
     deploy:
       replicas: 1

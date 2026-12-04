@@ -1,7 +1,7 @@
 import ipaddress
 import re
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pymongo.uri_parser import parse_uri
 
@@ -57,6 +57,11 @@ class Settings(BaseSettings):
     extract_service_timeout: int = Field(default=30, alias="EXTRACT_SERVICE_TIMEOUT")
     # 📋 Nivel de logging (12-Factor: se configura por entorno)
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+    # JSON array of {"token": "...", "principal_id": "...", "permissions": [...]}.
+    # Missing or malformed credentials leave the administrative API disabled.
+    admin_retry_credentials_json: SecretStr | None = Field(
+        default=None, alias="ADMIN_RETRY_CREDENTIALS_JSON"
+    )
 
     @field_validator("log_level")
     @classmethod

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from src.core.request_correlation import get_correlation_id
 
 ErrorClassification = Literal["transient", "permanent_input", "unclassified"]
 
@@ -133,10 +134,20 @@ class MS2Client:
         self,
         pdf_bytes: bytes,
         filename: str,
+        *,
+        correlation_id: str | None = None,
     ) -> ExtractionResult:
         """Submit one PDF and validate the successful extraction response."""
         phase_timeout = httpx.Timeout(self._timeout_seconds)
         deadline = asyncio.timeout(self._timeout_seconds)
+        effective_correlation_id = (
+            get_correlation_id() if correlation_id is None else correlation_id
+        )
+        headers = httpx.Headers(self._client.headers)
+        if "x-correlation-id" in headers:
+            del headers["x-correlation-id"]
+        if effective_correlation_id is not None:
+            headers["X-Correlation-ID"] = effective_correlation_id
 
         try:
             async with deadline:
@@ -151,6 +162,7 @@ class MS2Client:
                     },
                     timeout=phase_timeout,
                     follow_redirects=False,
+                    headers=headers,
                 )
         except TimeoutError as exc:
             # Do not misclassify an unrelated TimeoutError raised by the

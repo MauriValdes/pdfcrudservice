@@ -23,6 +23,7 @@ from fastapi import HTTPException, status  # noqa: E402
 
 from src.config.config import settings
 from src.core.logging_config import configure_logging
+from src.core.request_correlation import CorrelationContextMiddleware
 
 # Nombre del servicio: identifica el origen de cada registro.
 SERVICE_NAME = "ms3-crud"
@@ -34,6 +35,7 @@ configure_logging(SERVICE_NAME, level=settings.log_level)
 from fastapi import FastAPI  # noqa: E402
 
 from src.api.docs_api import router as docs_router  # noqa: E402
+from src.api.admin_api import router as admin_router  # noqa: E402
 from src.api.pdf_validation import PdfValidationExecutor  # noqa: E402
 from src.core.exceptions import register_exception_handlers  # noqa: E402
 from src.database.mongodb import db_connection, retry_connect  # noqa: E402
@@ -102,8 +104,12 @@ app = FastAPI(
 
 # Manejo centralizado de excepciones de dominio (AppError -> JSON HTTP)
 register_exception_handlers(app)
+app.add_middleware(CorrelationContextMiddleware)
 
 app.include_router(docs_router)
+# Deliberately separate from the public document router. Deployment must keep
+# this internal surface off the Gateway and public Traefik routes.
+app.include_router(admin_router)
 
 
 @app.get("/")

@@ -83,7 +83,7 @@ services:
     labels:
       # Etiquetas de Traefik para enrutar el puerto 80 hacia este servicio
       - traefik.enable=true
-      - traefik.http.routers.document-service.rule=Host(`localhost`) || Host(`extract.universidad.localhost`)
+      - "traefik.http.routers.document-service.rule=(Host(`localhost`) || Host(`extract.universidad.localhost`)) && !Path(`/admin`) && !PathPrefix(`/admin/`)"
       - traefik.http.routers.document-service.entrypoints=web
       - traefik.http.services.document-service.loadbalancer.server.port=8000
 

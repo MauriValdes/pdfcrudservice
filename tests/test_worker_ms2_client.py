@@ -11,6 +11,7 @@ import sys
 import httpx
 import pytest
 
+from src.core.request_correlation import reset_correlation_id, set_correlation_id
 from src.worker.ms2_client import (
     ExtractionResult,
     MS2Client,
@@ -77,6 +78,31 @@ async def test_extract_sends_one_exact_multipart_request_and_reuses_injected_cli
     assert b"application/pdf" in request.content
     assert PDF_BYTES in request.content
     assert not http_client.is_closed
+    await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_extract_propagates_exactly_one_effective_correlation_header():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=SUCCESS_BODY)
+
+    http_client, ms2 = make_client(handler)
+    http_client.headers.update(
+        {"x-correlation-id": "stale-default", "X-Other": "kept"}
+    )
+
+    context_token = set_correlation_id("effective-id")
+    try:
+        await ms2.extract(PDF_BYTES, "document.pdf")
+    finally:
+        reset_correlation_id(context_token)
+
+    assert len(requests) == 1
+    assert requests[0].headers.get_list("x-correlation-id") == ["effective-id"]
+    assert requests[0].headers["x-other"] == "kept"
     await http_client.aclose()
 
 

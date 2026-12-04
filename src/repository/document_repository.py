@@ -16,6 +16,7 @@ from src.core.exceptions import DatabaseUnavailableError
 from src.models.document import DocumentModel, DocumentStatus
 from src.schemas.document import DocumentCreate, DocumentUpdate, DocumentResponse
 from src.config.config import settings
+from src.core.request_correlation import get_correlation_id
 from src.repository.gridfs_repository import GridFSRepository
 
 # Errores de conectividad de PyMongo/Motor que indican indisponibilidad de
@@ -75,9 +76,15 @@ class InvalidObjectIdError(ValueError):
 
 
 class DocumentRepository:
-    def __init__(self, db):
+    def __init__(self, db, *, collection_name: str | None = None):
+        if collection_name is not None and (
+            not isinstance(collection_name, str) or not collection_name.strip()
+        ):
+            raise ValueError("collection_name must be a non-empty string")
         self.db = db
-        self.collection = _UnavailableAwareCollection(db[settings.mongo_collection])
+        self.collection = _UnavailableAwareCollection(
+            db[collection_name or settings.mongo_collection]
+        )
 
     async def find_by_checksum(self, checksum: str) -> dict | None:
         """Busca un documento en la base de datos por su hash único."""
@@ -104,6 +111,7 @@ class DocumentRepository:
             status=DocumentStatus.UPLOADING,
             created_at=now,
             updated_at=now,
+            correlation_id=get_correlation_id(),
             file_id=None,
             upload_owner_id=None,
             upload_lease_until=None,
@@ -113,6 +121,10 @@ class DocumentRepository:
             by_alias=True,
             exclude={"id"},
         )
+        if document.correlation_id is None:
+            document_data_for_insert.pop("correlation_id", None)
+        if document.processing_correlation_id is None:
+            document_data_for_insert.pop("processing_correlation_id", None)
 
         try:
             result = await self.collection.insert_one(document_data_for_insert)
@@ -339,7 +351,10 @@ class DocumentRepository:
         )
         result = None
         try:
-            result = await self.collection.insert_one(doc_orm.model_dump(by_alias=True, exclude={"id"}))
+            document_data = doc_orm.model_dump(by_alias=True, exclude={"id"})
+            if doc_orm.processing_correlation_id is None:
+                document_data.pop("processing_correlation_id", None)
+            result = await self.collection.insert_one(document_data)
         except _UNAVAILABLE_ERRORS as e:
             raise DatabaseUnavailableError() from e
         return str(result.inserted_id)

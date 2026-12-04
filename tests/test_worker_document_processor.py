@@ -1,11 +1,15 @@
 """RED tests for basic processing of one already-claimed document."""
 
 import asyncio
+import hashlib
+import io
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 from bson import ObjectId
@@ -22,6 +26,8 @@ from pymongo.errors import (
 )
 
 from src.core.exceptions import DatabaseUnavailableError
+from src.core.logging_config import JsonFormatter
+from src.core.request_correlation import get_correlation_id
 from src.models.document import DocumentModel, DocumentStatus
 from src.worker.exceptions import ProcessingLeaseLostError
 from src.worker.circuit_breaker import (
@@ -61,6 +67,337 @@ def _load_processor():
     from src.worker import document_processor
 
     return document_processor
+
+
+def test_processing_correlation_is_original_or_deterministic_legacy_uuid5():
+    from src.worker.document_processor import resolve_processing_correlation
+
+    document_id = str(ObjectId())
+    cycle_id = str(uuid4())
+    derived = str(
+        uuid5(NAMESPACE_URL, f"pdf-processing:{document_id}:{cycle_id}")
+    )
+    assert resolve_processing_correlation(
+        document_id, cycle_id, "reception-original"
+    ) == ("reception-original", "reception")
+    assert resolve_processing_correlation(
+        document_id,
+        cycle_id,
+        "reception-original",
+        "already-resolved-processing-id",
+    ) == ("already-resolved-processing-id", "manual_retry")
+    transient = _document(
+        correlation_id="reception-original",
+        processing_correlation_id="transient-processing-id",
+    )
+    assert transient.processing_correlation_id == "transient-processing-id"
+    assert transient.model_dump()["processing_correlation_id"] == (
+        "transient-processing-id"
+    )
+    assert resolve_processing_correlation(document_id, cycle_id, None) == (
+        derived,
+        "legacy_processing",
+    )
+    assert transient.processing_correlation_id == "transient-processing-id"
+
+
+@pytest.mark.parametrize(
+    ("reception_id", "cycle_id"),
+    [
+        ("original-reception", "administrative-cycle-correlation"),
+        ("same-opaque-id", "same-opaque-id"),
+    ],
+)
+def test_manual_retry_processing_source_comes_from_durable_cycle_field_presence(
+    reception_id, cycle_id
+):
+    from src.worker.document_processor import resolve_processing_correlation
+
+    assert resolve_processing_correlation(
+        str(ObjectId()),
+        str(uuid4()),
+        reception_id,
+        cycle_id,
+    ) == (cycle_id, "manual_retry")
+
+
+@pytest.mark.asyncio
+async def test_manual_retry_worker_event_uses_effective_hash_and_source(
+    monkeypatch, caplog
+):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    original_id = "original-reception"
+    administrative_id = "admin-retry-correlation"
+    document = _document(
+        correlation_id=original_id,
+        processing_correlation_id=administrative_id,
+    )
+    repository, gridfs, ms2 = _dependencies()
+    observed = []
+
+    async def extract(*_args, **_kwargs):
+        observed.append(get_correlation_id())
+        return SimpleNamespace(content="text", page_count=1)
+
+    ms2.extract.side_effect = extract
+    caplog.set_level(logging.INFO)
+    await _process(
+        processor,
+        document,
+        processing_repository=repository,
+        gridfs_repository=gridfs,
+        ms2_client=ms2,
+    )
+
+    started = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "document.processing.started"
+    )
+    assert observed == [administrative_id]
+    assert document.correlation_id == original_id
+    assert document.processing_correlation_id == administrative_id
+    assert started.correlation_source == "manual_retry"
+    assert started.correlation_id_hash == hashlib.sha256(
+        administrative_id.encode()
+    ).hexdigest()
+    rendered = JsonFormatter("pdf-worker").format(started)
+    assert administrative_id not in rendered
+    assert original_id not in rendered
+
+
+@pytest.mark.parametrize(
+    ("document_id", "cycle_id", "correlation_id", "processing_correlation_id"),
+    [
+        ("not-an-object-id", str(uuid4()), None, None),
+        (str(ObjectId()).upper(), str(uuid4()), None, None),
+        (str(ObjectId()), "not-a-uuid", None, None),
+        (str(ObjectId()), str(uuid4()).upper(), None, None),
+        (str(ObjectId()), str(uuid4()), "contains space", None),
+        (str(ObjectId()), str(uuid4()), None, "contains\t tab"),
+        (str(ObjectId()), str(uuid4()), "é", None),
+    ],
+)
+def test_invalid_durable_correlation_or_noncanonical_ids_are_rejected(
+    document_id, cycle_id, correlation_id, processing_correlation_id
+):
+    from src.worker.document_processor import resolve_processing_correlation
+
+    with pytest.raises(ValueError):
+        resolve_processing_correlation(
+            document_id,
+            cycle_id,
+            correlation_id,
+            processing_correlation_id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_processor_sets_and_cleans_per_document_correlation(monkeypatch):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document(correlation_id="durable-reception")
+    repository, gridfs, ms2 = _dependencies()
+    seen = []
+
+    async def extract(*args, **kwargs):
+        seen.append(get_correlation_id())
+        return SimpleNamespace(content="text", page_count=1)
+
+    ms2.extract.side_effect = extract
+    assert get_correlation_id() is None
+    await _process(
+        processor,
+        document,
+        processing_repository=repository,
+        gridfs_repository=gridfs,
+        ms2_client=ms2,
+    )
+    assert seen == ["durable-reception"]
+    assert get_correlation_id() is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_documents_keep_context_isolated_and_emit_safe_cycle_events(
+    monkeypatch, caplog
+):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    caplog.set_level(logging.INFO)
+    docs = [
+        _document(
+            correlation_id=f"durable-{index}",
+            processing_cycle_id=str(uuid4()),
+            worker_id=f"worker-{index}",
+        )
+        for index in range(2)
+    ]
+    dependencies = [_dependencies(), _dependencies()]
+    observed = []
+
+    async def extract_for(index):
+        async def extract(*_args, **_kwargs):
+            await asyncio.sleep(0)
+            observed.append((index, get_correlation_id()))
+            return SimpleNamespace(content="text", page_count=1)
+
+        dependencies[index][2].extract.side_effect = extract
+
+    await asyncio.gather(extract_for(0), extract_for(1))
+    await asyncio.gather(
+        *(
+            _process(
+                processor,
+                doc,
+                processing_repository=deps[0],
+                gridfs_repository=deps[1],
+                ms2_client=deps[2],
+            )
+            for doc, deps in zip(docs, dependencies)
+        )
+    )
+    assert sorted(observed) == [(0, "durable-0"), (1, "durable-1")]
+    assert get_correlation_id() is None
+    started = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "document.processing.started"
+    ]
+    assert len(started) == 2
+    for record, doc in zip(
+        sorted(started, key=lambda item: item.document_id),
+        sorted(docs, key=lambda item: item.id),
+    ):
+        assert record.correlation_id_hash == hashlib.sha256(
+            doc.correlation_id.encode()
+        ).hexdigest()
+        assert record.correlation_source == "reception"
+        assert record.processing_cycle_id == doc.processing_cycle_id
+        assert record.worker_id == doc.worker_id
+        assert doc.correlation_id not in record.getMessage()
+        json_record = JsonFormatter("pdf-worker").format(record)
+        payload = json.loads(json_record)
+        assert payload["event"] == "document.processing.started"
+        assert payload["correlation_id_hash"] == hashlib.sha256(
+            doc.correlation_id.encode()
+        ).hexdigest()
+        assert doc.correlation_id not in json_record
+
+
+@pytest.mark.asyncio
+async def test_legacy_uuid5_remains_stable_across_worker_reclaim_and_retry_cycle():
+    from src.worker.document_processor import resolve_processing_correlation
+
+    document_id = str(ObjectId())
+    stable_cycle = str(uuid4())
+    first_claim = _document(
+        _id=document_id,
+        processing_cycle_id=stable_cycle,
+        worker_id="worker-before-restart",
+    )
+    recovered_claim = first_claim.model_copy(
+        update={"worker_id": "worker-after-restart", "fencing_token": str(uuid4())}
+    )
+    first = resolve_processing_correlation(
+        first_claim.id, first_claim.processing_cycle_id, first_claim.correlation_id
+    )
+    recovered = resolve_processing_correlation(
+        recovered_claim.id,
+        recovered_claim.processing_cycle_id,
+        recovered_claim.correlation_id,
+    )
+    next_cycle = resolve_processing_correlation(
+        document_id, str(uuid4()), None
+    )
+    assert first == recovered
+    assert first[0] != next_cycle[0]
+    assert first[1] == next_cycle[1] == "legacy_processing"
+
+
+@pytest.mark.asyncio
+async def test_processor_exception_cleans_correlation_context(monkeypatch):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document(correlation_id="durable-before-error")
+    repository, gridfs, ms2 = _dependencies()
+    ms2.extract.side_effect = RuntimeError("safe error")
+
+    with pytest.raises(RuntimeError, match="safe error"):
+        await _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    assert get_correlation_id() is None
+
+
+@pytest.mark.asyncio
+async def test_worker_exception_is_safe_for_logging_after_context_cleanup(monkeypatch):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    correlation_id = "worker-private-correlation"
+    document = _document(correlation_id=correlation_id)
+    repository, gridfs, ms2 = _dependencies()
+    ms2.extract.side_effect = RuntimeError(
+        f"safe worker diagnostic correlation={correlation_id}"
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        await _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    assert get_correlation_id() is None
+
+    # Model the worker's outer error reporter, which runs after the processor
+    # has reset its ContextVar and may log the re-raised exception traceback.
+    stream = io.StringIO()
+    logger = logging.getLogger("src.worker.outer_error_probe")
+    previous_level, previous_propagate = logger.level, logger.propagate
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(JsonFormatter("pdf-worker"))
+    logger.setLevel(logging.ERROR)
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        error = raised.value
+        logger.error(
+            "worker task failed",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        output = stream.getvalue()
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+        logger.setLevel(previous_level)
+        logger.propagate = previous_propagate
+    assert correlation_id not in output
+
+
+@pytest.mark.asyncio
+async def test_processor_cancellation_cleans_correlation_context(monkeypatch):
+    processor = _load_processor()
+    _run_inline(monkeypatch, processor)
+    document = _document(correlation_id="durable-before-cancel")
+    repository, gridfs, ms2 = _dependencies()
+    ms2.extract.side_effect = asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+        )
+    assert get_correlation_id() is None
+
 
 
 def _process(processor, document, **dependencies):
@@ -2272,6 +2609,7 @@ def _ceil_bson_utc(value):
 @pytest.mark.asyncio
 async def test_circuit_rejection_releases_without_read_authorization_or_http(
     monkeypatch,
+    caplog,
     rejection,
     clock_value,
     poll_interval,
@@ -2281,7 +2619,10 @@ async def test_circuit_rejection_releases_without_read_authorization_or_http(
     _run_inline(monkeypatch, processor)
     now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
     monkeypatch.setattr(processor, "_utc_now", lambda: now, raising=False)
-    document = _document(attempt_count=3)
+    document = _document(
+        attempt_count=3,
+        correlation_id="breaker-rejection-correlation",
+    )
     repository, gridfs, ms2 = _dependencies()
     clock = _FakeMonotonicClock()
     breaker = _open_breaker(clock)
@@ -2290,15 +2631,16 @@ async def test_circuit_rejection_releases_without_read_authorization_or_http(
         probe = breaker.admit()
         assert isinstance(probe, Admitted)
 
-    outcome = await _process(
-        processor,
-        document,
-        processing_repository=repository,
-        gridfs_repository=gridfs,
-        ms2_client=ms2,
-        circuit_breaker=breaker,
-        circuit_breaker_busy_retry_seconds=poll_interval,
-    )
+    with caplog.at_level(logging.INFO, logger=processor.__name__):
+        outcome = await _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+            circuit_breaker=breaker,
+            circuit_breaker_busy_retry_seconds=poll_interval,
+        )
 
     assert outcome is processor.ProcessingResult.CIRCUIT_BREAKER_RELEASED
     gridfs.read.assert_not_awaited()
@@ -2316,6 +2658,20 @@ async def test_circuit_rejection_releases_without_read_authorization_or_http(
     )
     assert args[5] == _ceil_bson_utc(now + timedelta(seconds=delay))
     repository.fail_exhausted_processing.assert_not_awaited()
+    rejected_events = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "worker.circuit_breaker.rejected"
+    ]
+    assert len(rejected_events) == 1
+    event = rejected_events[0]
+    assert event.correlation_id_hash == hashlib.sha256(
+        b"breaker-rejection-correlation"
+    ).hexdigest()
+    assert event.reason == (
+        "half_open_busy" if rejection == "half-open-busy" else "open"
+    )
+    assert "breaker-rejection-correlation" not in caplog.text
     if rejection == "half-open-busy":
         assert breaker.state is CircuitBreakerState.HALF_OPEN
     else:
@@ -2438,13 +2794,14 @@ async def test_circuit_release_persistence_errors_propagate_without_compensation
 )
 @pytest.mark.asyncio
 async def test_half_open_ms2_outcome_resolves_breaker_before_document_write(
-    monkeypatch, outcome_kind, expected_state
+    monkeypatch, caplog, outcome_kind, expected_state
 ):
     processor = _load_processor()
     _run_inline(monkeypatch, processor)
     now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
     _freeze_retry_clock(monkeypatch, processor, now)
     document = _document(
+        correlation_id="breaker-transition-correlation",
         processing_cycle_started_at=now - timedelta(minutes=1)
     )
     repository, gridfs, ms2 = _dependencies()
@@ -2457,15 +2814,16 @@ async def test_half_open_ms2_outcome_resolves_breaker_before_document_write(
     elif outcome_kind == "neutral-failure":
         ms2.extract.side_effect = MS2HTTPError(400, "permanent_input", None)
 
-    outcome = await _process(
-        processor,
-        document,
-        processing_repository=repository,
-        gridfs_repository=gridfs,
-        ms2_client=ms2,
-        circuit_breaker=breaker,
-        circuit_breaker_busy_retry_seconds=1.0,
-    )
+    with caplog.at_level(logging.INFO, logger=processor.__name__):
+        outcome = await _process(
+            processor,
+            document,
+            processing_repository=repository,
+            gridfs_repository=gridfs,
+            ms2_client=ms2,
+            circuit_breaker=breaker,
+            circuit_breaker_busy_retry_seconds=1.0,
+        )
 
     assert breaker.state is expected_state
     ms2.extract.assert_awaited_once()
@@ -2478,6 +2836,25 @@ async def test_half_open_ms2_outcome_resolves_breaker_before_document_write(
     else:
         assert outcome is processor.ProcessingResult.FAILED_PERMANENT
         repository.fail_processing.assert_awaited_once()
+    transitions = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None)
+        == "worker.circuit_breaker.transition"
+    ]
+    expected_edges = [("open", "half_open")]
+    if outcome_kind == "success":
+        expected_edges.append(("half_open", "closed"))
+    elif outcome_kind == "eligible-failure":
+        expected_edges.append(("half_open", "open"))
+    assert [
+        (record.state_from, record.state_to) for record in transitions
+    ] == expected_edges
+    expected_hash = hashlib.sha256(
+        b"breaker-transition-correlation"
+    ).hexdigest()
+    assert all(record.correlation_id_hash == expected_hash for record in transitions)
+    assert "breaker-transition-correlation" not in caplog.text
 
 
 @pytest.mark.asyncio

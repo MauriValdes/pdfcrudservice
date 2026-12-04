@@ -63,6 +63,11 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
+from src.core.request_correlation import (
+    CorrelationHashFilter,
+    redact_request_values,
+)
+
 # ---------------------------------------------------------------------------
 # Constantes de entorno y valores por defecto
 # ---------------------------------------------------------------------------
@@ -351,7 +356,11 @@ class JsonFormatter(logging.Formatter):
         if collisions:
             payload["extra"] = collisions
 
-        return json.dumps(payload, ensure_ascii=self._ensure_ascii, default=str)
+        return json.dumps(
+            redact_request_values(payload),
+            ensure_ascii=self._ensure_ascii,
+            default=str,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -500,20 +509,21 @@ def build_logging_config(
                 "max_level": STDOUT_HANDLER_MAX_LEVEL,
             },
             "redaction": {"()": RedactionFilter},
+            "correlation_hash": {"()": CorrelationHashFilter},
         },
         "handlers": {
             "stdout": {
                 "()": DynamicStreamHandler,
                 "stream_name": "stdout",
                 "formatter": "default",
-                "filters": ["stdout_only", "redaction"],
+                "filters": ["stdout_only", "redaction", "correlation_hash"],
                 "level": "NOTSET",
             },
             "stderr": {
                 "()": DynamicStreamHandler,
                 "stream_name": "stderr",
                 "formatter": "default",
-                "filters": ["redaction"],
+                "filters": ["redaction", "correlation_hash"],
                 "level": "WARNING",
             },
         },

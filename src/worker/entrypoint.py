@@ -120,5 +120,8 @@ async def run_worker(
 
 def main() -> None:
     """Run the async worker entrypoint under a fresh event loop."""
+    from src.core.logging_config import configure_logging
+
+    configure_logging("pdf-worker")
     config = WorkerSettings()
     asyncio.run(run_worker(config))
