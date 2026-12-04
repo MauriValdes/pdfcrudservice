@@ -285,7 +285,7 @@ class RestoredMongoValidator:
                     or metadata.get("document_id") != str(doc_id)
                     or metadata.get("checksum") != doc.get("checksum")):
                 issue("gridfs.metadata_mismatch", _id=str(doc_id))
-            if isinstance(metadata, dict):
+            if isinstance(metadata, dict) and doc.get("status") == "uploading":
                 for owner_field in ("upload_owner_id", "upload_fencing_token"):
                     expected_owner = doc.get(owner_field)
                     if expected_owner is not None and metadata.get(owner_field) != expected_owner:
@@ -593,8 +593,17 @@ class RestoredMongoValidator:
                   and "partialFilterExpression" not in found
                   and "expireAfterSeconds" not in found
                   and "collation" not in found)
-        except Exception:
-            ok = False
+        except Exception as error:
+            report["indexes"][f"{collection.name}.{name}"] = None
+            code = getattr(error, "code", None)
+            issue(
+                "index.inspection_failed",
+                collection=collection.name,
+                index=name,
+                error_type=type(error).__name__,
+                **({"error_code": code} if type(code) is int else {}),
+            )
+            return
         report["indexes"][f"{collection.name}.{name}"] = ok
         if not ok:
             issue("index.missing_or_incompatible", collection=collection.name, index=name)

@@ -398,6 +398,24 @@ async def test_invalid_status_and_missing_index_are_reported_not_repaired(valid_
 
 
 @pytest.mark.asyncio
+async def test_index_listing_failure_is_not_misreported_as_missing_index(valid_validator):
+    collection = valid_validator.db["processed_pdfs"]
+
+    def fail_to_list_indexes():
+        raise RuntimeError("authorization details must not be persisted")
+
+    collection.list_indexes = fail_to_list_indexes
+    report = await valid_validator.validate()
+
+    assert report["indexes"]["processed_pdfs.checksum_unique"] is None
+    assert report["anomaly_counts"]["index.inspection_failed"] == 3
+    assert report["anomaly_counts"].get("index.missing_or_incompatible", 0) == 0
+    assert report["details"][0]["error_type"] == "RuntimeError"
+    assert "authorization details" not in json.dumps(report)
+    assert report["eligible_for_approval"] is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("content", "expected_anomaly"),
     [(b"pdf-data", None), (b"bad", "gridfs.chunk_length_mismatch")],
@@ -685,6 +703,47 @@ async def test_gridfs_missing_checksum_and_metadata_anomalies(valid_validator):
     valid_validator.db["fs.files"].rows[0]["metadata"]["document_id"] = str(ObjectId())
     report = await valid_validator.validate()
     assert report["anomaly_counts"]["gridfs.metadata_mismatch"] == 1
+    assert report["eligible_for_approval"] is False
+
+
+@pytest.mark.asyncio
+async def test_pending_upload_owner_tokens_are_historical_not_gridfs_identity(
+    valid_validator,
+):
+    _put_valid_pending(valid_validator)
+    document = valid_validator.db["processed_pdfs"].rows[0]
+    metadata = valid_validator.db["fs.files"].rows[0]["metadata"]
+    document.update(
+        upload_owner_id="reconciled-owner",
+        upload_fencing_token="reconciled-fence",
+    )
+    metadata.update(
+        upload_owner_id="original-upload-owner",
+        upload_fencing_token="original-upload-fence",
+    )
+
+    report = await valid_validator.validate()
+    assert report["anomaly_counts"].get("gridfs.metadata_mismatch", 0) == 0
+    assert report["eligible_for_approval"] is True
+
+
+@pytest.mark.asyncio
+async def test_uploading_owner_tokens_must_match_gridfs_metadata(valid_validator):
+    _put_valid_pending(valid_validator)
+    document = valid_validator.db["processed_pdfs"].rows[0]
+    metadata = valid_validator.db["fs.files"].rows[0]["metadata"]
+    document.update(
+        status="uploading",
+        upload_owner_id="active-owner",
+        upload_fencing_token="active-fence",
+    )
+    metadata.update(
+        upload_owner_id="stale-owner",
+        upload_fencing_token="stale-fence",
+    )
+
+    report = await valid_validator.validate()
+    assert report["anomaly_counts"]["gridfs.metadata_mismatch"] == 2
     assert report["eligible_for_approval"] is False
 
 
